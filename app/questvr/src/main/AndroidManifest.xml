@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Headset-only bridge. The VR category + focusaware metadata are what make
+         the Horizon OS shell launch this Activity as an immersive app instead of
+         a flat panel; without them the runtime treats the window as 2D and the
+         projection layer never reaches the compositor. -->
+    <uses-feature android:name="android.hardware.vr.headtracking" android:version="1" android:required="true"/>
+    <!-- Declaring hand tracking keeps Horizon OS from gating the launch behind a
+         "controllers required" dialog when the Touch controllers are asleep; the
+         bridge still binds the Touch profile and uses it when they wake up. -->
+    <uses-feature android:name="oculus.software.handtracking" android:required="false"/>
+    <meta-data android:name="com.oculus.handtracking.version" android:value="V2.0"/>
+
+    <application
+        android:label="@string/app_name"
+        android:allowBackup="false"
+        android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+
+        <activity
+            android:name=".QuestVrActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|density"
+            android:launchMode="singleTask"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="com.oculus.intent.category.VR"/>
+            </intent-filter>
+        </activity>
+
+        <meta-data android:name="com.oculus.supportedDevices" android:value="quest2|quest3|quest3s|questpro"/>
+        <meta-data android:name="com.oculus.vr.focusaware" android:value="true"/>
+    </application>
+</manifest>

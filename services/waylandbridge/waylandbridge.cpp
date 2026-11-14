@@ -1324,6 +1324,9 @@ static int g_xr_imu_hz = 200;     /* xr_imu_hz: polling rate */
 static char g_xr_imu_gyro[128] = "";  /* xr_imu_gyro/accel: empty = auto-detect */
 static char g_xr_imu_accel[128] = "";
 static char g_xr_match[256] = "vrcompositor,steamvr";
+/* xr_ext_dir: where an external pose/input provider writes (an app sandbox on
+ * Horizon OS cannot create files in runtime_dir). Empty = runtime_dir. */
+static char g_xr_ext_dir[256] = "";
 static bool g_xr_started = false;
 /* Android panel the XR compositor targets (from query_display) */
 static uint32_t g_panel_w = 0, g_panel_h = 0;
@@ -1500,6 +1503,8 @@ static void cfg_save_locked(void) {
     memcpy(igyro, g_xr_imu_gyro, sizeof(igyro));
     char iaccel[128];
     memcpy(iaccel, g_xr_imu_accel, sizeof(iaccel));
+    char ext[256];
+    memcpy(ext, g_xr_ext_dir, sizeof(ext));
     {
         FILE* f = fopen(AWL_CFG_PATH, "r");
         if (f) {
@@ -1522,6 +1527,8 @@ static void cfg_save_locked(void) {
                 snprintf(igyro, sizeof(igyro), "%s", got);
             if (cfg_parse_str(buf, "xr_imu_accel", got, sizeof(got)) == 0)
                 snprintf(iaccel, sizeof(iaccel), "%s", got);
+            if (cfg_parse_str(buf, "xr_ext_dir", got, sizeof(got)) == 0)
+                snprintf(ext, sizeof(ext), "%s", got);
         }
     }
     char tmp[128];
@@ -1538,7 +1545,7 @@ static void cfg_save_locked(void) {
                "  \"xr_predict\": %d,\n"
                "  \"xr_imu\": %d,\n  \"xr_imu_hz\": %d,\n"
                "  \"xr_imu_gyro\": \"%s\",\n  \"xr_imu_accel\": \"%s\",\n"
-               "  \"xr_match\": \"%s\",\n"
+               "  \"xr_match\": \"%s\",\n  \"xr_ext_dir\": \"%s\",\n"
                "  \"desktop_mode\": %d,\n  \"desktop_match\": \"%s\",\n"
                "  \"runtime_dir\": \"%s\",\n  \"socket_listen\": %d\n}\n",
             g_cfg_zoom, g_cfg_init_w, g_cfg_init_h, g_cfg_scale_mode,
@@ -1547,7 +1554,7 @@ static void cfg_save_locked(void) {
             g_xr_enabled, g_xr_mode, g_xr_refresh, g_xr_eye_w, g_xr_eye_h,
             g_xr_fov, g_xr_ipd, g_xr_scale, g_xr_k1, g_xr_k2, g_xr_ca, g_xr_predict,
             g_xr_imu, g_xr_imu_hz, igyro, iaccel,
-            match,
+            match, ext,
             g_desktop_mode, dmatch,
             rt, sl);
     if (fclose(f) != 0)
@@ -1603,6 +1610,7 @@ static void xr_configure_locked(void) {
     c.ca = (float)g_xr_ca / 1000.0f;
     c.predict_ms = g_xr_predict;
     snprintf(c.match, sizeof(c.match), "%s", g_xr_match);
+    snprintf(c.ext_dir, sizeof(c.ext_dir), "%s", g_xr_ext_dir);
     if (!g_xr_started) {
         awl_xr_start(c, g_panel_w, g_panel_h, g_panel_hz);
         g_xr_started = true;
@@ -1724,6 +1732,9 @@ static void cfg_load_and_apply(void) {
         }
         if (cfg_parse_str(buf, "xr_match", g_xr_match, sizeof(g_xr_match)) == 0)
             LOGI("config: xr_match=\"%s\"", g_xr_match);
+        if (cfg_parse_str(buf, "xr_ext_dir", g_xr_ext_dir, sizeof(g_xr_ext_dir)) == 0 &&
+            g_xr_ext_dir[0] == '/')
+            LOGI("config: xr_ext_dir=%s", g_xr_ext_dir);
         if (cfg_parse_str(buf, "xr_imu_gyro", g_xr_imu_gyro, sizeof(g_xr_imu_gyro)) == 0 &&
             g_xr_imu_gyro[0])
             LOGI("config: xr_imu_gyro=\"%s\"", g_xr_imu_gyro);
@@ -1868,7 +1879,8 @@ static int cfg_set(const std::string& key, int32_t val) {
 static int cfg_set_str(const std::string& key, const std::string& val) {
     const bool is_xr = key == "xr_match";
     const bool is_imu_dev = key == "xr_imu_gyro" || key == "xr_imu_accel";
-    if (!is_xr && !is_imu_dev && key != "desktop_match") {
+    const bool is_ext_dir = key == "xr_ext_dir";
+    if (!is_xr && !is_imu_dev && !is_ext_dir && key != "desktop_match") {
         LOGE("config set: unknown string key '%s'", key.c_str());
         return -1;
     }
@@ -1879,7 +1891,7 @@ static int cfg_set_str(const std::string& key, const std::string& val) {
     for (unsigned char c : val) {
         /* device paths only: no quotes/backslashes (the file is not escaped),
          * and nothing that could not plausibly be a path */
-        if (is_imu_dev) {
+        if (is_imu_dev || is_ext_dir) {
             const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                             (c >= '0' && c <= '9') || c == '/' || c == '.' || c == '_' ||
                             c == '-' || c == ':' || c == '+' || c == ',';
@@ -1895,7 +1907,20 @@ static int cfg_set_str(const std::string& key, const std::string& val) {
             return -3;
         }
     }
-    if (is_imu_dev) {
+    if (is_ext_dir) {
+        if (!val.empty() && (val[0] != '/' || val.size() + 16 >= sizeof(g_xr_ext_dir))) {
+            LOGE("config set: xr_ext_dir '%s' invalid (need absolute, short)", val.c_str());
+            return -4;
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_cfg_lock);
+            snprintf(g_xr_ext_dir, sizeof(g_xr_ext_dir), "%s", val.c_str());
+            cfg_save_locked();
+        }
+        /* awl_xr_start() maps the provider blocks once, so a live change cannot
+         * remap them: persist it and tell the operator how to apply it */
+        LOGI("config set: xr_ext_dir saved; restart the daemon to map it");
+    } else if (is_imu_dev) {
         {
             std::lock_guard<std::mutex> lk(g_cfg_lock);
             if (key == "xr_imu_gyro")
@@ -2537,7 +2562,7 @@ static binder_status_t host_on_transact(AIBinder* binder, transaction_code_t cod
             v = g_desktop_mode;
         }
         else if (key == "xr_match" || key == "desktop_match" || key == "xr_imu_gyro" ||
-                 key == "xr_imu_accel") {
+                 key == "xr_imu_accel" || key == "xr_ext_dir") {
             /* the string half of the config — answered as a string16, read by
              * WlBinder.configGetStr (a numeric read of these keys stays -1) */
             char tmp[256];
@@ -2547,7 +2572,8 @@ static binder_status_t host_on_transact(AIBinder* binder, transaction_code_t cod
                          key == "xr_match" ? g_xr_match
                          : key == "desktop_match" ? g_desktop_match
                          : key == "xr_imu_gyro" ? g_xr_imu_gyro
-                                                 : g_xr_imu_accel);
+                         : key == "xr_imu_accel" ? g_xr_imu_accel
+                                                 : g_xr_ext_dir);
             }
             AParcel_writeString(out, tmp, (int32_t)strlen(tmp));
             return STATUS_OK;

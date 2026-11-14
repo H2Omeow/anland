@@ -1,0 +1,44 @@
+// Quest headset bridge APK: owns the headset display through OpenXR and feeds
+// anland's runtime dir with head pose + Touch input. The container-side SteamVR
+// driver (xr/driver) reads those files, so the guest compositor gets 6DoF on a
+// Quest without the daemon knowing anything about OpenXR.
+//
+// Ships a prebuilt libquestvr.so from src/main/jniLibs: the dev SDK install has
+// no CMake component, so the native half is built by build_native.sh with the
+// host cmake + NDK. Re-run that script after touching src/main/cpp.
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.anlandnext.questvr'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'com.anlandnext.questvr'
+        minSdk 29
+        targetSdk 29
+        versionCode 1
+        versionName '0.1'
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    lint {
+        // Sideloaded headset tool — targetSdk 29 matches the phone APK (same
+        // legacy window semantics) and Play is not a distribution channel here.
+        disable 'ExpiredTargetSdkVersion'
+    }
+}

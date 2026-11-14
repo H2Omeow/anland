@@ -12,6 +12,7 @@
 #                    #   Release: LOGD hot-path tracing compiled out (awl_log.h)
 #   make native-debug  # same binary with LOGD tracing compiled in → build/waylandbridge-debug
 #   make apk        # com.anlandnext APK (gradle project in app/, via gradlew)
+#   make vr-apk     # Quest OpenXR bridge APK (app/questvr, sideload onto the headset)
 #   make module     # SukiSU module zip (build/module/anland-awl.zip; includes pulse/)
 #   make pulse      # PulseAudio for Android (Termux sink modules) → build/pulse-stage (module pulse/)
 #   make pulse-deps # its static deps: libsndfile / libsoxr / libltdl (tarballs, sha256-pinned)
@@ -35,7 +36,10 @@ PATH := $(JAVA_HOME)/bin:$(PATH)
 export PATH
 endif
 
-SDKM     := $(ANDROID_HOME)/cmdline-tools/latest/bin/sdkmanager
+# cmdline-tools used to unpack as cmdline-tools/latest; some SDK installs hand
+# back cmdline-tools/cmdline-tools, so take whichever exists.
+SDKM     := $(firstword $(wildcard $(ANDROID_HOME)/cmdline-tools/latest/bin/sdkmanager \
+                                     $(ANDROID_HOME)/cmdline-tools/*/bin/sdkmanager))
 NDK      := $(ANDROID_HOME)/ndk/$(NDK_VERSION)
 BT       := $(ANDROID_HOME)/build-tools/$(BT_VERSION)
 PLATFORM := $(ANDROID_HOME)/platforms/$(PLATFORM_VER)/android.jar
@@ -54,7 +58,7 @@ PA_DEPS   := $(OUT)/pulse-deps
 PA_STAGE  := $(OUT)/pulse-stage
 PA_ROOT   := $(PA_STAGE)$(PA_PREFIX)
 
-.PHONY: all check-tools native native-debug apk module pulse pulse-deps anlandx libffi vr clean
+.PHONY: all check-tools native native-debug apk vr-apk module pulse pulse-deps anlandx libffi vr clean
 
 all: native apk module anlandx
 	md5sum "$(OUT)/waylandbridge" "$(OUT)/anland-wayland.apk" \
@@ -132,6 +136,29 @@ testapk: native
 	"$(BT)/apksigner" verify --print-certs "$(OUT)/anland-testapp.apk" | head -3
 	ls -la "$(OUT)/anland-testapp.apk"
 	echo "OK: $(OUT)/anland-testapp.apk"
+
+# ---------------- Quest bridge APK (OpenXR provider, app/questvr) ----------------
+# The headset half: an OpenXR activity that owns the display and publishes head
+# pose + Touch into anland-xr-pose-ext / anland-xr-input-ext. Kept out of `apk`
+# because it only makes sense on a headset running Horizon OS; the daemon finds
+# it through `xr_ext_dir` (docs/vr.md, "Providers that live in an app sandbox").
+# Debug build on purpose: no signing config, and it is a sideloaded tool.
+# No check-tools: the APK needs neither NDK $(NDK_VERSION) nor build-tools
+# $(BT_VERSION) — build_native.sh takes whichever NDK is installed and gradle
+# provisions its own platform/build-tools — and pulling ~1 GB of NDK 29 just to
+# package three Java files is not worth it.
+vr-apk:
+	[ -n "$(ANDROID_HOME)" ] || { echo "ERROR: ANDROID_HOME not set (SDK root directory)"; exit 1; }
+	[ -n "$(JAVA_HOME)" ] || { echo "ERROR: JAVA_HOME not set (JDK root directory)"; exit 1; }
+	(cd app/questvr && ./build_native.sh)
+	(cd app && ./gradlew --no-daemon -q :questvr:assembleDebug --configure-on-demand)
+	mkdir -p "$(OUT)"
+	cp -f app/questvr/build/outputs/apk/debug/questvr-debug.apk "$(OUT)/anland-questvr.apk"
+	APKSIGNER="$(BT)/apksigner"; [ -x "$$APKSIGNER" ] || APKSIGNER=$$(command -v apksigner || true)
+	if [ -n "$$APKSIGNER" ]; then "$$APKSIGNER" verify --print-certs "$(OUT)/anland-questvr.apk" | head -3
+	else echo "note: no apksigner found, skipping signature check"; fi
+	ls -la "$(OUT)/anland-questvr.apk"
+	echo "OK: $(OUT)/anland-questvr.apk (adb install -r)"
 
 # ---------------- SukiSU module zip ----------------
 # Template lives in module/ (module.prop / sepolicy.rule / service.sh /

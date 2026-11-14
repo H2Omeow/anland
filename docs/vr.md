@@ -205,6 +205,25 @@ non-zero, unlike the glasses case.
   set `xr_mode = 1` and use SteamVR's seated mode, or feed poses from an OpenXR
   bridge through `anland-xr-pose-ext` (below). Everything else (SBS output,
   distortion, controllers) works either way.
+
+#### Why the SBS preset is not the Horizon OS path
+
+The preset above assumes anland owns the panel: the window texture is split
+left/right and pre-distorted, and the lens in front of the panel undoes the
+distortion. Horizon OS does not give a 2D window the panel — it composites the
+window as a flat layer inside the immersive shell and applies its own lens
+distortion afterwards. Two consequences: the halves of an SBS image reach the
+eyes as two flat images with no parallax, and the barrel pass is distorted a
+second time. This is reasoned from how Horizon OS composites 2D windows; the
+SBS route has not been tried in-headset.
+
+What *has* produced frames on a Quest 3S (panther, Android 14) is the OpenXR
+bridge in `app/questvr`: a separate app that owns an OpenXR session, renders
+each eye into its own swapchain layer, and publishes head pose plus both
+controllers into the provider blocks described below. Measured on the device:
+runtime `Oculus 205.206.0`, 1680×1760 per eye, `GL_SRGB8_ALPHA8` swapchain,
+71.8 fps, `XrTime` on the same clock as `CLOCK_MONOTONIC` (the predicted
+display time was 14.6–16.8 ms ahead of the sample).
 - Root is a hard requirement in any case: `anland` is a KernelSU/SukiSU module
   plus a binder daemon in the `awl_daemon` domain.
 
@@ -286,6 +305,74 @@ Rules the daemon applies:
 The same trick works one level down: if something writes real per-controller
 poses into `anland-xr-input` (`c[i].quat`/`c[i].pos` non-identity), the driver
 uses them instead of the head-plus-shoulder fallback.
+### Providers that live in an app sandbox (`xr_ext_dir`)
+
+On Horizon OS an app cannot create files in the daemon runtime dir:
+`/data/local/tmp/awl` is `shell_data_file`, and even `chmod 0777` leaves
+`untrusted_app` with `EACCES` (measured: `Permission denied` on
+`/data/local/tmp/awl/anland-xr-pose-ext`, then a fallback to the app private
+dir). The daemon runs as root, so the read direction works; only the write
+direction is blocked. `xr_ext_dir` points the *read* side at the provider
+sandbox:
+
+```json
+  "xr_ext_dir": "/data/user/0/com.anlandnext.questvr/files/awl",
+```
+
+- Absolute path only; empty (or relative) keeps the runtime dir. Like
+  `runtime_dir`, it is read once in `awl_xr_start()` because the blocks are
+  mapped at boot — `config set xr_ext_dir …` persists it and logs that a
+  restart is required (`config get xr_ext_dir` reads it back).
+- `anland-xr-pose-ext` keeps its old meaning (head pose). `anland-xr-input-ext`
+  is new: the same `anland_xr_input` layout, written by the provider. The
+  daemon merges it in `publish_input_locked()` — slots with `present = 1` are
+  copied over the binder snapshot, slots the provider drops are released, and
+  a provider that goes silent for 250 ms loses its slots instead of freezing
+  the last pose. The guest still reads one file (`anland-xr-input`, in the
+  runtime dir), so the container side is unchanged.
+- The daemon never creates these files (`O_RDONLY`), so a missing provider is
+  not an error; `xr: xr_ext_dir=… exists but carries no provider block yet`
+  means the directory is there but the app has not published.
+
+`app/questvr` is the reference provider (a separate APK,
+`com.anlandnext.questvr`, no dependency on `libawl`):
+
+- It hosts an OpenXR session itself and renders per-eye projection layers, so
+  the headset compositor — not the 2D window pipeline — supplies the display.
+  It publishes the head pose into `anland-xr-pose-ext` and both Touch
+  controllers into `anland-xr-input-ext` (grip-space pose, trigger/squeeze as
+  floats with a 0.65/0.45 hysteresis for the click bits, thumbstick, A/B/X/Y,
+  menu).
+- OpenXR init details that cost real debugging time, if a different bridge is
+  written later: the runtime must be negotiated in the loader order (dlopen →
+  runtime `xrInitializeLoaderKHR` → `xrNegotiateLoaderRuntimeInterface`;
+  negotiate first makes `xrCreateInstance` fail with `XR_ERROR_RUNTIME_FAILURE`),
+  `maxApiVersion` must be at least 1.1.59, `xrEnumerateInstanceExtensionProperties`
+  must run before `xrCreateInstance` or the runtime filters
+  `XR_KHR_android_create_instance` out, and localized action names must be
+  unique per action set.
+- Build and install:
+
+```sh
+cd app/questvr && ./build_native.sh          # NDK 27 cmake, no gradle ndk block
+cd app && ./gradlew :questvr:assembleDebug --configure-on-demand
+adb install -r questvr/build/outputs/apk/debug/questvr-debug.apk
+adb shell am start -a android.intent.action.MAIN \
+  -c com.oculus.intent.category.VR -n com.anlandnext.questvr/.QuestVrActivity \
+  --es anland.dir /data/local/tmp/awl
+```
+
+- The manifest needs the VR category, `com.oculus.supportedDevices`,
+  `com.oculus.vr.focusaware`, and a `oculus.software.handtracking`
+  `uses-feature` with `required="false"` plus
+  `com.oculus.handtracking.version = V2.0`; without those the shell holds the
+  launch behind `LaunchCheckControllerRequiredDialogActivity` while Touch
+  controllers are asleep. The headset must also be awake, or
+  `VolumetricWindowManager` delays the start.
+- `xr/tools/xr_ext_check.c` reads the provider directory exactly like the
+  daemon does (seqlock, magic, 250 ms freshness) and prints a verdict; build it
+  with `cc -O2 -I xr/include xr/tools/xr_ext_check.c -o /tmp/xr_ext_check` and
+  point it at a pulled copy of the directory when testing from a PC.
 
 ## Verifying a session
 
@@ -297,6 +384,14 @@ uses them instead of the head-plus-shoulder fallback.
   `xr: root IMU on (…)` when the root reader started, `xr: root IMU provider is
   live - Activity poses are paused` on the first accepted sample, and
   `xr: external pose provider is live …` when `anland-xr-pose-ext` takes over.
+- `xr: external input provider is live (…/anland-xr-input-ext) - controller N
+  tracked` — the controller block from `xr_ext_dir` was merged for the first
+  time; if the app stops publishing, the daemon logs nothing further and the
+  slots simply fall back to the binder pose after 250 ms.
+- `xr/tools/xr_ext_check [-w] <dir>` — validates a provider directory offline:
+  seqlock consistency, magic, sample age against the 250 ms window, and the
+  per-controller button/stick fields. Exit status 0 means the daemon would use
+  both blocks.
 - `logcat -s anland-imu` — which IIO device the daemon picked and at what rate.
 - `logcat -s AwlWindowActivity` on the host — `applyXrState` logs the geometry
   it was handed, and `asked for <n> Hz` whether the panel accepted the mode.

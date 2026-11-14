@@ -36,6 +36,10 @@ struct awl_xr_config {
     float ca = 0.0f;           /* xr_ca: chromatic aberration strength */
     int predict_ms = 0;        /* xr_predict: extrapolate the pose by this much */
     char match[256] = "vrcompositor,steamvr"; /* xr_match: comma separated titles */
+    /* xr_ext_dir: directory the optional external provider writes into, used
+     * when that provider cannot write the daemon runtime dir (an app sandbox
+     * on Horizon OS). Empty = the runtime dir itself. Read by awl_xr_start. */
+    char ext_dir[256] = "";
 };
 
 /* Boot the subsystem: mmap the pose/input files, publish anland-xr-display.

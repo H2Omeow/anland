@@ -182,6 +182,20 @@ Quest 3S 是双面板 Android 设备：每眼 1832×1920，默认 90 Hz（可开
 - 无论如何 root 都是硬前提：`anland` 是一个 KernelSU/SukiSU 模块，加上一个跑在
   `awl_daemon` 域的 binder 守护进程。
 
+#### 为什么在 Horizon OS 上不能走 SBS 预设
+
+上面的预设假设 anland 占着面板：窗口纹理切成左右两半、先做桶形预畸变，再交给面板
+前面的镜片抵消掉。Horizon OS 不给 2D 窗口面板——它把窗口当成沉浸式 shell 里的一个
+平面图层合成，之后再统一做自己的镜片畸变。两个后果：SBS 的左右两半到达眼睛时都是
+没有视差的平面图，而桶形那一遍会被再畸变一次。这一条是从 Horizon OS 合成 2D 窗口的
+方式推出来的，SBS 这条路没有在头显里实测过。
+
+在 Quest 3S（panther，Android 14）上**真的出过画面**的是 `app/questvr` 里的 OpenXR
+桥：它是一个独立 app，自己开 OpenXR 会话、每眼渲染到自己的 swapchain 图层，再把头姿
+和两只手柄写进下面说的提供者块。设备实测：runtime `Oculus 205.206.0`、每眼 1680×1760、
+`GL_SRGB8_ALPHA8` swapchain、71.8 fps；`XrTime` 与 `CLOCK_MONOTONIC` 同一时钟域
+（预测显示时间比采样时刻领先 14.6–16.8 ms）。
+
 然后在容器里：
 
 ```sh
@@ -247,6 +261,62 @@ anland_xr_seq_end(&blk->seq);
 
 同样的办法在低一层也能用：如果有东西往 `anland-xr-input` 里写真实的手柄位姿
 （`c[i].quat`/`c[i].pos` 不是单位值），驱动就会用真实位姿，而不是“头姿 + 肩部偏移”。
+### 提供者住在 app 沙箱里（`xr_ext_dir`）
+
+Horizon OS 上 app 没法在守护进程的运行时目录里建文件：`/data/local/tmp/awl` 是
+`shell_data_file`，即使 `chmod 0777`，`untrusted_app` 拿到的还是 `EACCES`（实测：
+写 `/data/local/tmp/awl/anland-xr-pose-ext` 报 `Permission denied`，随后回退到 app
+私有目录）。守护进程是 root，读方向没问题，被挡住的只有写方向。`xr_ext_dir` 把
+**读**的那一侧指到提供者沙箱：
+
+```json
+  "xr_ext_dir": "/data/user/0/com.anlandnext.questvr/files/awl",
+```
+
+- 只接受绝对路径；空（或相对路径）等于还在运行时目录。和 `runtime_dir` 一样，它在
+  `awl_xr_start()` 里只读一次（块在启动时 mmap 好），所以 `config set xr_ext_dir …`
+  只负责持久化并提示需要重启守护进程（`config get xr_ext_dir` 能读回来）。
+- `anland-xr-pose-ext` 含义不变（头姿）。`anland-xr-input-ext` 是新增的：同样的
+  `anland_xr_input` 布局，由提供者写。守护进程在 `publish_input_locked()` 里合并——
+  `present = 1` 的槽位整体覆盖 binder 快照，提供者丢掉的槽位会被释放，静默超过
+  250 ms 就收回槽位、而不是冻在最后一次位姿上。容器里的 guest 仍然只读一个文件
+  （运行时目录里的 `anland-xr-input`），所以容器侧不用改。
+- 这两个文件守护进程**永远不会创建**（`O_RDONLY`），提供者缺位不算错误；日志
+  `xr: xr_ext_dir=… exists but carries no provider block yet` 表示目录在了、但 app
+  还没发布过。
+
+`app/questvr` 是参考实现（独立 APK，`com.anlandnext.questvr`，不依赖 `libawl`）：
+
+- 它自己开 OpenXR 会话、渲染每眼投影图层，所以提供显示的是头显合成器，而不是 2D 窗口
+  那条路。头姿写 `anland-xr-pose-ext`，两只 Touch 写 `anland-xr-input-ext`（grip 空间
+  位姿；trigger/squeeze 是浮点，click 位用 0.65/0.45 迟滞合成；摇杆、A/B/X/Y、menu）。
+- 如果以后另写一个桥，这些 OpenXR 初始化细节是真正花过时间的：运行时必须按 loader 的
+  顺序协商（dlopen → 调 runtime 的 `xrInitializeLoaderKHR` → 再
+  `xrNegotiateLoaderRuntimeInterface`；先协商会让 `xrCreateInstance` 报
+  `XR_ERROR_RUNTIME_FAILURE`），`maxApiVersion` 至少 1.1.59，
+  `xrEnumerateInstanceExtensionProperties` 必须在 `xrCreateInstance` 之前跑一次，
+  否则 runtime 会把 `XR_KHR_android_create_instance` 过滤掉；同一个 action set 里
+  localized action name 不能重名。
+- 构建与安装：
+
+```sh
+cd app/questvr && ./build_native.sh          # NDK 27 cmake，不走 gradle 的 ndk 块
+cd app && ./gradlew :questvr:assembleDebug --configure-on-demand
+adb install -r questvr/build/outputs/apk/debug/questvr-debug.apk
+adb shell am start -a android.intent.action.MAIN \
+  -c com.oculus.intent.category.VR -n com.anlandnext.questvr/.QuestVrActivity \
+  --es anland.dir /data/local/tmp/awl
+```
+
+- manifest 需要 VR category、`com.oculus.supportedDevices`、
+  `com.oculus.vr.focusaware`，以及 `oculus.software.handtracking` 的
+  `uses-feature`（`required="false"`）加 `com.oculus.handtracking.version = V2.0`；
+  少了这些，Touch 手柄休眠时 shell 会把启动扣在
+  `LaunchCheckControllerRequiredDialogActivity`。头显也必须醒着，否则
+  `VolumetricWindowManager` 会延迟启动。
+- `xr/tools/xr_ext_check.c` 按守护进程的方式读提供者目录（seqlock、magic、250 ms
+  新鲜度）并给结论；`cc -O2 -I xr/include xr/tools/xr_ext_check.c -o /tmp/xr_ext_check`
+  就能在 PC 上对着 pull 下来的目录跑。
 
 ## 验证一次会话
 
@@ -258,6 +328,12 @@ anland_xr_seq_end(&blk->seq);
   有 `xr: root IMU on (…)`，第一个被采纳的采样有 `xr: root IMU provider is live -
   Activity poses are paused`；`anland-xr-pose-ext` 接管时有
   `xr: external pose provider is live …`。
+- `xr: external input provider is live (…/anland-xr-input-ext) - controller N
+  tracked` —— `xr_ext_dir` 里的手柄块第一次被合并；app 停止发布后守护进程不再打日志，
+  槽位在 250 ms 后自然回退到 binder 位姿。
+- `xr/tools/xr_ext_check [-w] <dir>` —— 离线校验提供者目录：seqlock 一致性、magic、
+  采样年龄是否在 250 ms 窗口内、每只手柄的按键/摇杆字段。退出码 0 表示两个块守护进程
+  都会用。
 - `logcat -s anland-imu` —— 守护进程挑了哪个 IIO 设备、跑多少 Hz。
 - 宿主上 `logcat -s AwlWindowActivity` —— `applyXrState` 会打印它拿到的几何参数，
   `asked for <n> Hz` 表示面板是否接受了这个模式。

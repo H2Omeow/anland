@@ -13,6 +13,9 @@ local.properties
 # testapp packaged native executable (built by make native)
 app/testapp/src/main/jniLibs/
 
+# questvr packaged bridge library (built by app/questvr/build_native.sh / make vr-apk)
+app/questvr/src/main/jniLibs/
+
 # gradle native build intermediates (libawl cmake)
 .cxx/
 

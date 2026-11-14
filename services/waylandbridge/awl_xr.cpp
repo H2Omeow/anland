@@ -95,9 +95,17 @@ state g;
 int g_pose_fd = -1;
 int g_input_fd = -1;
 int g_ext_fd = -1; /* optional 6DoF provider: anland-xr-pose-ext */
+int g_input_ext_fd = -1; /* optional controller provider: anland-xr-input-ext */
 anland_xr_pose_block* g_pose_map = nullptr;
 anland_xr_input_block* g_input_map = nullptr;
 anland_xr_pose_block* g_ext_map = nullptr;
+anland_xr_input_block* g_input_ext_map = nullptr;
+/* controller slots currently owned by the external provider, so they can be
+ * released (present=0) when it goes stale instead of sticking to a dead pose */
+bool g_ext_input_owned[ANLAND_XR_MAX_CONTROLLERS] = {false, false};
+bool g_ext_input_logged = false;
+/* where the external provider writes (cfg.ext_dir); "" = the runtime dir */
+char g_ext_dir[256] = "";
 
 GLuint g_prog = 0;
 GLuint g_vao = 0;
@@ -155,11 +163,20 @@ void* map_block(const char* name, int* fd_out) {
     return p;
 }
 
-/* Read-only mapping for a block somebody else owns (the optional 6DoF
- * provider). Absent file is not an error: 3DoF is the default. */
+/* Path of a block somebody else owns: the runtime dir, unless the provider
+ * lives in a directory the daemon only has read access to (xr_ext_dir — an
+ * app sandbox on Horizon OS cannot create files in /data/local/tmp/awl). */
+void ext_path(const char* name, char* out, size_t n) {
+    if (g_ext_dir[0]) snprintf(out, n, "%s/%s", g_ext_dir, name);
+    else anland_xr_path(name, out, n);
+}
+
+/* Read-only mapping for a block somebody else owns (the optional 6DoF pose
+ * provider and the optional controller provider). Absent file is not an
+ * error: 3DoF and the binder fallback stay in charge. */
 void* map_block_ro(const char* name, int* fd_out) {
     char path[512];
-    anland_xr_path(name, path, sizeof(path));
+    ext_path(name, path, sizeof(path));
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return nullptr;
     void* p = mmap(nullptr, ANLAND_XR_BLOCK_BYTES, PROT_READ, MAP_SHARED, fd, 0);
@@ -168,7 +185,7 @@ void* map_block_ro(const char* name, int* fd_out) {
         return nullptr;
     }
     *fd_out = fd;
-    LOGI("xr: %s mapped (external pose provider)", path);
+    LOGI("xr: %s mapped (external provider)", path);
     return p;
 }
 
@@ -339,8 +356,61 @@ void publish_pose_locked(void) {
     anland_xr_seq_end(seq);
 }
 
+/* Overlay a fresh external controller block. An OpenXR bridge on Horizon OS
+ * tracks the Touch controllers, but an app cannot create files in
+ * /data/local/tmp/awl, so it publishes into xr_ext_dir instead; the daemon
+ * keeps publishing anland-xr-input for the guest (the container driver still
+ * reads one file) and merges the slots the provider marks present. Slots it
+ * does not mark keep whatever the binder path produced — a pure upgrade. */
+void overlay_input_ext_locked(void) {
+    anland_xr_input ext;
+    bool fresh = false;
+    if (g_input_ext_map) {
+        const volatile uint32_t* seq = (const volatile uint32_t*)&g_input_ext_map->seq;
+        for (int attempt = 0; attempt < 8 && !fresh; attempt++) {
+            uint32_t before = anland_xr_seq_read(seq);
+            if (before & 1u) continue;
+            if (g_input_ext_map->magic != ANLAND_XR_INPUT_MAGIC) return;
+            memcpy(&ext, &g_input_ext_map->input, sizeof(ext));
+            uint32_t after = anland_xr_seq_read(seq);
+            if (!anland_xr_seq_stable(before, after)) continue;
+            if (ext.sample_ns == 0) return;
+            const uint64_t now = now_ns();
+            fresh = now >= ext.sample_ns && now - ext.sample_ns <= kPoseFreshNs;
+        }
+    }
+    if (!fresh) {
+        /* provider gone or stale: give its slots back instead of freezing the
+         * last pose it published */
+        for (int i = 0; i < ANLAND_XR_MAX_CONTROLLERS; i++) {
+            if (!g_ext_input_owned[i]) continue;
+            g.input.c[i].present = 0;
+            g_ext_input_owned[i] = false;
+        }
+        return;
+    }
+    const uint32_t n = ext.n < ANLAND_XR_MAX_CONTROLLERS ? ext.n : ANLAND_XR_MAX_CONTROLLERS;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!ext.c[i].present) {
+            if (g_ext_input_owned[i]) g.input.c[i].present = 0;
+            g_ext_input_owned[i] = false;
+            continue;
+        }
+        g.input.c[i] = ext.c[i];
+        g_ext_input_owned[i] = true;
+        if (!g_ext_input_logged) {
+            char path[512];
+            ext_path(ANLAND_XR_INPUT_EXT_FILE, path, sizeof(path));
+            LOGI("xr: external input provider is live (%s) - controller %u tracked", path, i);
+            g_ext_input_logged = true;
+        }
+    }
+    if (ext.sample_ns > g.input.sample_ns) g.input.sample_ns = ext.sample_ns;
+}
+
 void publish_input_locked(void) {
     if (!g_input_map) return;
+    overlay_input_ext_locked();
     volatile uint32_t* seq = (volatile uint32_t*)&g_input_map->seq;
     anland_xr_seq_begin(seq);
     g_input_map->magic = ANLAND_XR_INPUT_MAGIC;
@@ -522,6 +592,10 @@ bool awl_xr_start(const awl_xr_config& cfg, uint32_t panel_w, uint32_t panel_h,
                   double refresh_hz) {
     std::lock_guard<std::mutex> lk(g.lock);
     g.cfg = cfg;
+    /* xr_ext_dir is read here (like runtime_dir): changing it needs a daemon
+     * restart, because the blocks below are mapped once. */
+    snprintf(g_ext_dir, sizeof(g_ext_dir), "%s", cfg.ext_dir);
+    if (g_ext_dir[0] != '/') g_ext_dir[0] = 0; /* absolute only; else runtime dir */
     g.panel_w = panel_w;
     g.panel_h = panel_h;
     g.panel_hz = refresh_hz > 1.0 ? refresh_hz : 72.0;
@@ -535,6 +609,12 @@ bool awl_xr_start(const awl_xr_config& cfg, uint32_t panel_w, uint32_t panel_h,
     /* Optional 6DoF provider (ARCore activity, OpenXR bridge): whoever writes
      * this block owns position; the IMU session stays the fallback. */
     g_ext_map = (anland_xr_pose_block*)map_block_ro(ANLAND_XR_POSE_EXT_FILE, &g_ext_fd);
+    /* Optional controller provider (same bridge): per-hand poses and buttons
+     * for the slots it marks present, merged into the input block above. */
+    g_input_ext_map =
+        (anland_xr_input_block*)map_block_ro(ANLAND_XR_INPUT_EXT_FILE, &g_input_ext_fd);
+    if (!g_ext_map && !g_input_ext_map && g_ext_dir[0])
+        LOGI("xr: xr_ext_dir=%s exists but carries no provider block yet", g_ext_dir);
     compute_display_locked();
     publish_display_locked();
     /* a pose block that was never written must not look like a valid pose */
@@ -889,13 +969,16 @@ void awl_xr_shutdown(void) {
     if (g_pose_map) munmap(g_pose_map, ANLAND_XR_BLOCK_BYTES);
     if (g_input_map) munmap(g_input_map, ANLAND_XR_BLOCK_BYTES);
     if (g_ext_map) munmap(g_ext_map, ANLAND_XR_BLOCK_BYTES);
+    if (g_input_ext_map) munmap(g_input_ext_map, ANLAND_XR_BLOCK_BYTES);
     if (g_pose_fd >= 0) close(g_pose_fd);
     if (g_input_fd >= 0) close(g_input_fd);
     if (g_ext_fd >= 0) close(g_ext_fd);
+    if (g_input_ext_fd >= 0) close(g_input_ext_fd);
     g_pose_map = nullptr;
     g_input_map = nullptr;
     g_ext_map = nullptr;
-    g_pose_fd = g_input_fd = g_ext_fd = -1;
+    g_input_ext_map = nullptr;
+    g_pose_fd = g_input_fd = g_ext_fd = g_input_ext_fd = -1;
     if (g_vao) glDeleteVertexArrays(1, &g_vao);
     if (g_prog) glDeleteProgram(g_prog);
     g_vao = 0;

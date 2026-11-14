@@ -52,6 +52,13 @@
  * plain 3DoF; nothing else changes. */
 #define ANLAND_XR_POSE_EXT_FILE "anland-xr-pose-ext"
 
+/* Optional per-controller input from the same external provider (same layout
+ * as anland-xr-input). A provider that cannot write the daemon runtime dir —
+ * an app sandbox on Horizon OS, say — writes this into a directory the daemon
+ * can read (xr_ext_dir); the daemon keeps publishing anland-xr-input for the
+ * guest and overlays only the controller slots this block marks present. */
+#define ANLAND_XR_INPUT_EXT_FILE "anland-xr-input-ext"
+
 #define ANLAND_XR_POSE_MAGIC 0x41585031u  /* "AXP1" */
 #define ANLAND_XR_INPUT_MAGIC 0x41584931u /* "AXI1" */
 
