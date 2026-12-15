@@ -189,6 +189,26 @@ void* map_block_ro(const char* name, int* fd_out) {
     return p;
 }
 
+/* The daemon maps the provider blocks once, so a provider that starts after
+ * the daemon would stay invisible. Pre-create the block instead: the runtime
+ * dir belongs to the daemon, and on Horizon OS creating a file in
+ * /data/local/tmp is what SELinux refuses — opening a file that already
+ * exists is allowed. An existing file is never touched. */
+void ensure_ext_block(const char* name) {
+    char path[512];
+    ext_path(name, path, sizeof(path));
+    struct stat st;
+    if (stat(path, &st) == 0) return;
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+    if (fd < 0) {
+        LOGI("xr: cannot pre-create %s: %s", path, strerror(errno));
+        return;
+    }
+    if (ftruncate(fd, ANLAND_XR_BLOCK_BYTES) == 0) chmod(path, 0666);
+    close(fd);
+    LOGI("xr: pre-created %s for a provider that starts later", path);
+}
+
 /* Copy a pose block out with the seqlock handshake; false = torn/stale/empty. */
 bool read_pose_block(const anland_xr_pose_block* blk, anland_xr_pose* out) {
     if (!blk) return false;
@@ -584,6 +604,9 @@ void quat_to_mat3(const double q[4], float m[9]) {
 
 } /* namespace */
 
+/* Defined below with the external-provider state, used by awl_xr_start. */
+void maybe_take_external_locked(void);
+
 /* ------------------------------------------------------------------ */
 /* public API                                                          */
 /* ------------------------------------------------------------------ */
@@ -608,9 +631,11 @@ bool awl_xr_start(const awl_xr_config& cfg, uint32_t panel_w, uint32_t panel_h,
     g_input_map = (anland_xr_input_block*)map_block(ANLAND_XR_INPUT_FILE, &g_input_fd);
     /* Optional 6DoF provider (ARCore activity, OpenXR bridge): whoever writes
      * this block owns position; the IMU session stays the fallback. */
+    ensure_ext_block(ANLAND_XR_POSE_EXT_FILE);
     g_ext_map = (anland_xr_pose_block*)map_block_ro(ANLAND_XR_POSE_EXT_FILE, &g_ext_fd);
     /* Optional controller provider (same bridge): per-hand poses and buttons
      * for the slots it marks present, merged into the input block above. */
+    ensure_ext_block(ANLAND_XR_INPUT_EXT_FILE);
     g_input_ext_map =
         (anland_xr_input_block*)map_block_ro(ANLAND_XR_INPUT_EXT_FILE, &g_input_ext_fd);
     if (!g_ext_map && !g_input_ext_map && g_ext_dir[0])
@@ -627,6 +652,12 @@ bool awl_xr_start(const awl_xr_config& cfg, uint32_t panel_w, uint32_t panel_h,
         g_input_map->magic = 0;
         g_input_map->seq = 0;
     }
+    /* Start order is "provider first, daemon second" (the provider creates the
+     * blocks). Adopt what is already there instead of waiting for the first
+     * guest frame: a freshly started daemon then logs the provider as live and
+     * the first guest frame already carries controller poses. */
+    if (g_input_ext_map) overlay_input_ext_locked();
+    if (g_ext_map) maybe_take_external_locked();
     g.started = true;
     LOGI("xr: started (enabled=%d mode=%d match=\"%s\")", g.cfg.enabled ? 1 : 0,
          g.cfg.mode, g.cfg.match);
