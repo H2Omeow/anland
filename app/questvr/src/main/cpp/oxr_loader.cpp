@@ -218,4 +218,12 @@ bool loader_init(JavaVM* vm, jobject activity, std::string* err) {
     return ensure_runtime(vm, activity, err);
 }
 
+void loader_reset() {
+    // g_lib stays loaded: the runtime may still own threads, and dlopen() only
+    // bumps its reference count next time.
+    g_gipa = nullptr;
+    g_inited = false;
+    g_origin[0] = 0;
+}
+
 }  // namespace oxr

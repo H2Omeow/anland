@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -25,8 +26,10 @@
 
 #include <GLES3/gl3.h>
 
+#include <atomic>
 #include <map>
 #include <mutex>
+#include <thread>
 
 #define AWL_TAG "anland-xr"
 #include "awl_log.h"
@@ -60,6 +63,13 @@ struct state {
      * would make the reprojection jitter instead of track. */
     uint64_t ext_ns = 0;
     bool ext_logged = false;
+
+    /* What the headset itself reported through that provider. It outranks
+     * xr_fov / xr_ipd, which can only guess; kept when the provider pauses,
+     * because the headset is still the same one. */
+    bool ext_fov_ok = false;
+    float ext_fov[2][4] = {{0}};   /* left, right, top, bottom tangents */
+    double ext_ipd = 0.0;
 
     /* last pose produced by the daemon's own root-side IMU reader. Also a
      * "provider is live" marker: while it keeps updating, the Activity's IMU
@@ -104,6 +114,8 @@ anland_xr_input_block* g_input_ext_map = nullptr;
  * released (present=0) when it goes stale instead of sticking to a dead pose */
 bool g_ext_input_owned[ANLAND_XR_MAX_CONTROLLERS] = {false, false};
 bool g_ext_input_logged = false;
+uint64_t g_ext_input_ns = 0; /* sample merged last, to publish each one once */
+std::atomic<bool> g_poll_stop{false};
 /* where the external provider writes (cfg.ext_dir); "" = the runtime dir */
 char g_ext_dir[256] = "";
 
@@ -257,7 +269,8 @@ void quat_to_ang_vel(const double q0[4], const double q1[4], double dt, double o
     const double angle = 2.0 * acos(w);
     const double sn = sqrt(fmax(0.0, 1.0 - w * w));
     if (sn < 1e-9) return; /* no rotation (or an exact half turn, unhelpful) */
-    const double k = angle / (sn * dt);
+    /* q and -q are the same rotation: take the short way round */
+    const double k = (angle > M_PI ? angle - 2.0 * M_PI : angle) / (sn * dt);
     out[0] = dq[0] * k;
     out[1] = dq[1] * k;
     out[2] = dq[2] * k;
@@ -309,7 +322,16 @@ void compute_display_locked(void) {
     d.fov_bottom = -tan_v;
     d.fov_top = tan_v;
 
-    d.ipd = g.cfg.ipd_mm > 20.0f && g.cfg.ipd_mm < 90.0f ? (double)g.cfg.ipd_mm / 1000.0 : 0.0635;
+    if (g.ext_fov_ok) {
+        const float (*f)[4] = g.ext_fov;
+        d.fov_left = f[0][0]; d.fov_right = f[0][1];
+        d.fov_top = f[0][2]; d.fov_bottom = f[0][3];
+        d.fov_r_left = f[1][0]; d.fov_r_right = f[1][1];
+        d.fov_r_top = f[1][2]; d.fov_r_bottom = f[1][3];
+    }
+
+    d.ipd = g.ext_ipd > 0.0 ? g.ext_ipd
+            : g.cfg.ipd_mm > 20.0f && g.cfg.ipd_mm < 90.0f ? (double)g.cfg.ipd_mm / 1000.0 : 0.0635;
     d.render_scale = scale;
     d.version = ANLAND_XR_WIRE_VERSION;
 
@@ -353,9 +375,10 @@ void publish_display_locked(void) {
         LOGE("xr: rename %s: %s", path, strerror(errno));
         return;
     }
-    LOGI("xr: display %ux%u/eye, mode=%u, %.1f Hz, fov=%.1f deg, ipd=%.1f mm",
+    LOGI("xr: display %ux%u/eye, mode=%u, %.1f Hz, fov=%.1f deg, ipd=%.1f mm%s",
          g.disp.eye_width, g.disp.eye_height, g.disp.mode, g.disp.refresh_hz,
-         g.cfg.fov_deg, g.cfg.ipd_mm);
+         (atan(g.disp.fov_right) - atan(g.disp.fov_left)) * 180.0 / M_PI,
+         g.disp.ipd * 1000.0, g.ext_fov_ok ? " (from the headset)" : "");
 }
 
 void publish_pose_locked(void) {
@@ -381,8 +404,9 @@ void publish_pose_locked(void) {
  * /data/local/tmp/awl, so it publishes into xr_ext_dir instead; the daemon
  * keeps publishing anland-xr-input for the guest (the container driver still
  * reads one file) and merges the slots the provider marks present. Slots it
- * does not mark keep whatever the binder path produced — a pure upgrade. */
-void overlay_input_ext_locked(void) {
+ * does not mark keep whatever the binder path produced — a pure upgrade.
+ * Returns true when g.input changed, i.e. there is something to publish. */
+bool overlay_input_ext_locked(void) {
     anland_xr_input ext;
     bool fresh = false;
     if (g_input_ext_map) {
@@ -390,11 +414,11 @@ void overlay_input_ext_locked(void) {
         for (int attempt = 0; attempt < 8 && !fresh; attempt++) {
             uint32_t before = anland_xr_seq_read(seq);
             if (before & 1u) continue;
-            if (g_input_ext_map->magic != ANLAND_XR_INPUT_MAGIC) return;
+            if (g_input_ext_map->magic != ANLAND_XR_INPUT_MAGIC) break;
             memcpy(&ext, &g_input_ext_map->input, sizeof(ext));
             uint32_t after = anland_xr_seq_read(seq);
             if (!anland_xr_seq_stable(before, after)) continue;
-            if (ext.sample_ns == 0) return;
+            if (ext.sample_ns == 0) break;
             const uint64_t now = now_ns();
             fresh = now >= ext.sample_ns && now - ext.sample_ns <= kPoseFreshNs;
         }
@@ -402,12 +426,14 @@ void overlay_input_ext_locked(void) {
     if (!fresh) {
         /* provider gone or stale: give its slots back instead of freezing the
          * last pose it published */
+        bool released = false;
         for (int i = 0; i < ANLAND_XR_MAX_CONTROLLERS; i++) {
             if (!g_ext_input_owned[i]) continue;
             g.input.c[i].present = 0;
             g_ext_input_owned[i] = false;
+            released = true;
         }
-        return;
+        return released;
     }
     const uint32_t n = ext.n < ANLAND_XR_MAX_CONTROLLERS ? ext.n : ANLAND_XR_MAX_CONTROLLERS;
     for (uint32_t i = 0; i < n; i++) {
@@ -417,6 +443,8 @@ void overlay_input_ext_locked(void) {
             continue;
         }
         g.input.c[i] = ext.c[i];
+        /* the guest ignores slots past n, and without an Activity n is 0 */
+        if (g.input.n <= i) g.input.n = i + 1;
         g_ext_input_owned[i] = true;
         if (!g_ext_input_logged) {
             char path[512];
@@ -426,16 +454,24 @@ void overlay_input_ext_locked(void) {
         }
     }
     if (ext.sample_ns > g.input.sample_ns) g.input.sample_ns = ext.sample_ns;
+    const bool is_new = ext.sample_ns != g_ext_input_ns;
+    g_ext_input_ns = ext.sample_ns;
+    return is_new;
 }
 
-void publish_input_locked(void) {
+/* Write g.input out as it is. */
+void write_input_locked(void) {
     if (!g_input_map) return;
-    overlay_input_ext_locked();
     volatile uint32_t* seq = (volatile uint32_t*)&g_input_map->seq;
     anland_xr_seq_begin(seq);
     g_input_map->magic = ANLAND_XR_INPUT_MAGIC;
     g_input_map->input = g.input;
     anland_xr_seq_end(seq);
+}
+
+void publish_input_locked(void) {
+    overlay_input_ext_locked();
+    write_input_locked();
 }
 
 /* ------------------------------------------------------------------ */
@@ -462,30 +498,32 @@ const char* kFs =
     "in vec2 v_uv;\n"
     "uniform sampler2D u_tex;\n"
     "uniform vec4 u_src;   /* u0, v0, su, sv */\n"
-    "uniform vec4 u_fov;   /* left, right, top, bottom (tangents) */\n"
+    "uniform vec4 u_fov[2]; /* per eye: left, right, top, bottom (tangents) */\n"
     "uniform vec2 u_k;     /* barrel k1, k2 */\n"
     "uniform mat3 u_warp;  /* eye-space rotation */\n"
     "uniform float u_ca;   /* chromatic aberration */\n"
     "uniform int u_mode;   /* 1 mono, 2 sbs-h, 3 sbs-v */\n"
     "out vec4 frag;\n"
-    "vec2 tan_of(vec2 n) {\n"
-    "  return vec2(mix(u_fov.x, u_fov.y, 0.5 + 0.5 * n.x),\n"
-    "              mix(u_fov.w, u_fov.z, 0.5 + 0.5 * n.y));\n"
+    "vec2 tan_of(vec2 n, vec4 fov) {\n"
+    "  return vec2(mix(fov.x, fov.y, 0.5 + 0.5 * n.x),\n"
+    "              mix(fov.w, fov.z, 0.5 + 0.5 * n.y));\n"
     "}\n"
     "void main() {\n"
     "  vec2 e = v_uv;\n"
     "  float eye = 0.0;\n"
     "  if (u_mode == 2) { eye = step(0.5, e.x); e.x = fract(e.x * 2.0); }\n"
     "  else if (u_mode == 3) { eye = step(0.5, e.y); e.y = fract(e.y * 2.0); }\n"
+    "  /* v_uv is bottom-up, and the right eye is the lower half in sbs-v */\n"
+    "  vec4 fov = mix(u_fov[0], u_fov[1], u_mode == 3 ? 1.0 - eye : eye);\n"
     "  vec2 n = e * 2.0 - 1.0;\n"
     "  float r2 = dot(n, n);\n"
     "  vec2 d = n * (1.0 + u_k.x * r2 + u_k.y * r2 * r2);\n"
-    "  vec3 dir = vec3(tan_of(d), -1.0);\n"
+    "  vec3 dir = vec3(tan_of(d, fov), -1.0);\n"
     "  vec3 w = u_warp * dir;\n"
     "  vec2 t2 = vec2(w.x / -w.z, w.y / -w.z);\n"
     "  vec2 base;\n"
-    "  base.x = (t2.x - u_fov.x) / (u_fov.y - u_fov.x);\n"
-    "  base.y = (t2.y - u_fov.w) / (u_fov.z - u_fov.w);\n"
+    "  base.x = (t2.x - fov.x) / (fov.y - fov.x);\n"
+    "  base.y = (t2.y - fov.w) / (fov.z - fov.w);\n"
     "  if (u_mode == 2) base.x = (base.x + eye) * 0.5;\n"
     "  else if (u_mode == 3) base.y = (base.y + eye) * 0.5;\n"
     "  base.y = 1.0 - base.y;   /* source row 0 is the top */\n"
@@ -606,6 +644,8 @@ void quat_to_mat3(const double q[4], float m[9]) {
 
 /* Defined below with the external-provider state, used by awl_xr_start. */
 void maybe_take_external_locked(void);
+bool ext_fresh_locked(void);
+void ext_poll_main(void);
 
 /* ------------------------------------------------------------------ */
 /* public API                                                          */
@@ -659,6 +699,10 @@ bool awl_xr_start(const awl_xr_config& cfg, uint32_t panel_w, uint32_t panel_h,
     if (g_input_ext_map) overlay_input_ext_locked();
     if (g_ext_map) maybe_take_external_locked();
     g.started = true;
+    if (g_ext_map || g_input_ext_map) {
+        g_poll_stop = false;
+        std::thread(ext_poll_main).detach(); /* takes g.lock, so it starts after us */
+    }
     LOGI("xr: started (enabled=%d mode=%d match=\"%s\")", g.cfg.enabled ? 1 : 0,
          g.cfg.mode, g.cfg.match);
     return true;
@@ -728,6 +772,34 @@ bool awl_xr_pose_valid(void) {
     return g.pose_ok && now_ns() - g.pose_ns < kPoseFreshNs;
 }
 
+/* Take over the frustum and IPD the provider's headset reports. The display
+ * file is rewritten only when they really change. Caller holds g.lock. */
+void take_ext_geometry_locked(const anland_xr_pose& p) {
+    bool changed = false;
+    bool ok = true;
+    for (int e = 0; e < 2; e++) {
+        const float* f = p.eye_fov[e];
+        for (int i = 0; i < 4; i++) ok = ok && isfinite(f[i]) && fabsf(f[i]) < 10.0f;
+        ok = ok && f[1] - f[0] > 0.1f && f[2] - f[3] > 0.1f;
+    }
+    if (ok) {
+        for (int e = 0; e < 2; e++)
+            for (int i = 0; i < 4; i++)
+                if (!g.ext_fov_ok || fabsf(g.ext_fov[e][i] - p.eye_fov[e][i]) > 1e-3f) changed = true;
+        if (changed) {
+            memcpy(g.ext_fov, p.eye_fov, sizeof(g.ext_fov));
+            g.ext_fov_ok = true;
+        }
+    }
+    if (p.ipd > 0.04 && p.ipd < 0.09 && fabs(p.ipd - g.ext_ipd) > 2e-4) {
+        g.ext_ipd = p.ipd;
+        changed = true;
+    }
+    if (!changed) return;
+    compute_display_locked();
+    publish_display_locked();
+}
+
 /* Adopt a fresher pose from the optional external provider (anland-xr-pose-ext).
  * That file is the plug-in point for real 6DoF: an ARCore activity on a phone,
  * or an OpenXR bridge on the headset, can publish position and orientation
@@ -737,7 +809,14 @@ void maybe_take_external_locked(void) {
     if (!g_ext_map) return;
     anland_xr_pose p;
     if (!read_pose_block(g_ext_map, &p)) return;
-    if (p.sample_ns <= g.pose_ns) return;
+    /* Compare with the provider's own last sample, not with g.pose_ns: the
+     * IMU runs faster, so against its stamps the provider would keep losing. */
+    if (p.sample_ns <= g.ext_ns) return;
+    const uint64_t now = now_ns();
+    if (now > p.sample_ns && now - p.sample_ns > kPoseFreshNs) return; /* leftover block */
+    /* leftover from before a reboot: CLOCK_MONOTONIC started over, and adopting
+     * a stamp from the future would lock the live provider out */
+    if (p.sample_ns > now + kPoseFreshNs) return;
     double q[4] = {p.quat[0], p.quat[1], p.quat[2], p.quat[3]};
     const double n = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
     if (n < 1e-6) return;
@@ -745,7 +824,9 @@ void maybe_take_external_locked(void) {
 
     double prev[4];
     for (int i = 0; i < 4; i++) prev[i] = g.q[i];
-    const double dt = (double)(p.sample_ns - g.pose_ns) * 1e-9;
+    /* only the provider's own previous sample is in the same frame */
+    const double dt = g.ext_ns && g.pose_ns == g.ext_ns
+                          ? (double)(p.sample_ns - g.ext_ns) * 1e-9 : 0.0;
 
     for (int i = 0; i < 4; i++) g.q[i] = q[i];
     for (int i = 0; i < 3; i++) g.pos[i] = p.pos[i];
@@ -755,6 +836,8 @@ void maybe_take_external_locked(void) {
         for (int i = 0; i < 3; i++) g.ang_vel[i] = p.ang_vel[i];
     } else if (dt > 1e-6) {
         quat_to_ang_vel(prev, q, dt, g.ang_vel);
+    } else {
+        for (int i = 0; i < 3; i++) g.ang_vel[i] = 0.0;
     }
     g.pose_ns = p.sample_ns;
     g.period_ns = (uint32_t)p.period_ns;
@@ -764,7 +847,28 @@ void maybe_take_external_locked(void) {
         g.ext_logged = true;
         LOGI("xr: external pose provider is live (%s) - IMU poses paused", ANLAND_XR_POSE_EXT_FILE);
     }
+    take_ext_geometry_locked(p);
     publish_pose_locked();
+}
+
+/* The provider blocks have no wakeup, and the window's renderer cannot stand in
+ * for one: an immersive bridge covers the window, the Activity pauses, and the
+ * daemon stops drawing it. So poll them here, whoever else is running. */
+void ext_poll_main(void) {
+    pthread_setname_np(pthread_self(), "awl-xr-ext");
+    while (!g_poll_stop.load()) {
+        long sleep_ms = 500; /* XR off */
+        {
+            std::lock_guard<std::mutex> lk(g.lock);
+            if (g.cfg.enabled && g.cfg.mode >= 1) {
+                maybe_take_external_locked();
+                if (overlay_input_ext_locked()) write_input_locked();
+                sleep_ms = ext_fresh_locked() ? 2 : 50;
+            }
+        }
+        struct timespec ts = {sleep_ms / 1000, (sleep_ms % 1000) * 1000000L};
+        nanosleep(&ts, nullptr);
+    }
 }
 
 /* True while an external provider is still delivering poses. */
@@ -953,13 +1057,14 @@ void awl_xr_draw(uint64_t id, uint32_t tex, uint32_t bw, uint32_t bh, int vw, in
         }
     }
 
-    /* Reprojection: R = q_now ⊗ conj(q_prev) — the rotation the head made
-     * since the frame it is showing was composed. */
+    /* Reprojection: R = conj(q_prev) ⊗ q_now — the rotation the head made since
+     * the frame it is showing was composed, in eye space: the shader turns a
+     * direction seen now into the one the old frame was rendered with. */
     float warp[9];
     if (fresh) {
         double c[4] = {-q_prev[0], -q_prev[1], -q_prev[2], q_prev[3]};
         double rel[4];
-        quat_mul(q_now, c, rel);
+        quat_mul(c, q_now, rel);
         quat_to_mat3(rel, warp);
     } else {
         /* no fresh pose (no IMU session attached, or the Activity paused):
@@ -968,8 +1073,12 @@ void awl_xr_draw(uint64_t id, uint32_t tex, uint32_t bw, uint32_t bh, int vw, in
         quat_to_mat3(id, warp);
     }
 
-    const float fov_l = (float)disp.fov_left, fov_r = (float)disp.fov_right;
-    const float fov_t = (float)disp.fov_top, fov_b = (float)disp.fov_bottom;
+    float fov[8]; /* two vec4 */
+    for (int e = 0; e < 2; e++) {
+        double f[4];
+        anland_xr_display_eye_fov(&disp, e, f);
+        for (int i = 0; i < 4; i++) fov[e * 4 + i] = (float)f[i];
+    }
 
     glUseProgram(g_prog);
     glDisable(GL_BLEND);
@@ -978,7 +1087,7 @@ void awl_xr_draw(uint64_t id, uint32_t tex, uint32_t bw, uint32_t bh, int vw, in
     glBindTexture(GL_TEXTURE_2D, (GLuint)tex);
     glUniform1i(g_u_tex, 0);
     glUniform4f(g_u_src, u0, v0, su, sv);
-    glUniform4f(g_u_fov, fov_l, fov_r, fov_t, fov_b);
+    glUniform4fv(g_u_fov, 2, fov);
     glUniform2f(g_u_k, cfg.k1, cfg.k2);
     glUniformMatrix3fv(g_u_warp, 1, GL_FALSE, warp);
     glUniform1f(g_u_ca, cfg.ca > 0.0f ? cfg.ca : 0.0f);
@@ -997,6 +1106,8 @@ void awl_xr_draw(uint64_t id, uint32_t tex, uint32_t bw, uint32_t bh, int vw, in
 }
 
 void awl_xr_shutdown(void) {
+    g_poll_stop = true;
+    std::lock_guard<std::mutex> lk(g.lock); /* the poller only touches the maps under it */
     if (g_pose_map) munmap(g_pose_map, ANLAND_XR_BLOCK_BYTES);
     if (g_input_map) munmap(g_input_map, ANLAND_XR_BLOCK_BYTES);
     if (g_ext_map) munmap(g_ext_map, ANLAND_XR_BLOCK_BYTES);

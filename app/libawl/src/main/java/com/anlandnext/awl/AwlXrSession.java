@@ -106,7 +106,7 @@ final class AwlXrSession implements SensorEventListener {
     private final boolean[] present = new boolean[NC];
     private final int[] devId = {-1, -1};
 
-    private final int[] push = new int[1 + NC * 9];
+    private final int[] push = new int[NC * 9];
     private final Runnable pushTick = new Runnable() {
         @Override
         public void run() {
@@ -315,7 +315,7 @@ final class AwlXrSession implements SensorEventListener {
         int n = 0;
         synchronized (this) {
             for (int i = 0; i < NC; i++) {
-                int o = 1 + i * 9;
+                int o = i * 9;
                 push[o + 0] = present[i] ? 1 : 0;
                 push[o + 1] = buttons[i];
                 push[o + 2] = fix(trigger[i]);

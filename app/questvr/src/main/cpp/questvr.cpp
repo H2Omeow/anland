@@ -52,7 +52,7 @@ constexpr XrVersion kAppApiVersion = XR_MAKE_VERSION(1, 0, 34);
 // ---------------------------------------------------------------- state ----
 
 JavaVM* g_vm = nullptr;
-jobject g_activity = nullptr;  // global ref, kept for the process lifetime
+jobject g_activity = nullptr;  // global ref to the Activity that owns the bridge
 std::atomic<bool> g_active{false};
 std::atomic<bool> g_stop{false};
 std::atomic<bool> g_started{false};
@@ -387,6 +387,9 @@ struct XrFn {
     PFN_xrCreateSession CreateSession;
     PFN_xrBeginSession BeginSession;
     PFN_xrEndSession EndSession;
+    PFN_xrRequestExitSession RequestExitSession;
+    PFN_xrDestroySession DestroySession;
+    PFN_xrDestroyInstance DestroyInstance;
     PFN_xrPollEvent PollEvent;
     PFN_xrWaitFrame WaitFrame;
     PFN_xrBeginFrame BeginFrame;
@@ -476,6 +479,9 @@ bool load_fns(std::string* err) {
     LOAD(CreateSession)
     LOAD(BeginSession)
     LOAD(EndSession)
+    LOAD(RequestExitSession)
+    LOAD(DestroySession)
+    LOAD(DestroyInstance)
     LOAD(PollEvent)
     LOAD(WaitFrame)
     LOAD(BeginFrame)
@@ -840,9 +846,14 @@ bool create_actions(std::string* err) {
             return false;
         }
         if (h == 0) {
+            // The wire shares one bit pair per hand: X/Y travel as A/B of slot 0.
             if (!add("menu_left", "Menu", XR_ACTION_TYPE_BOOLEAN_INPUT,
-                     "/user/hand/left/input/menu/click", &hand.menu)) {
-                *err = "action menu_left";
+                     "/user/hand/left/input/menu/click", &hand.menu) ||
+                !add("x_left", "X", XR_ACTION_TYPE_BOOLEAN_INPUT,
+                     "/user/hand/left/input/x/click", &hand.a) ||
+                !add("y_left", "Y", XR_ACTION_TYPE_BOOLEAN_INPUT,
+                     "/user/hand/left/input/y/click", &hand.b)) {
+                *err = "actions menu/x/y";
                 return false;
             }
         } else {
@@ -885,6 +896,17 @@ bool create_action_spaces(std::string* err) {
             *err = "xrCreateActionSpace -> " + std::to_string(r);
             return false;
         }
+    }
+    // Until the set is attached xrSyncActions fails with
+    // XR_ERROR_ACTIONSET_NOT_ATTACHED and every action reads as inactive, so the
+    // input block would carry present=0 and all-zero buttons forever.
+    XrSessionActionSetsAttachInfo ai{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+    ai.countActionSets = 1;
+    ai.actionSets = &g_action_set;
+    XrResult r = f.AttachSessionActionSets(g_session, &ai);
+    if (XR_FAILED(r)) {
+        *err = "xrAttachSessionActionSets -> " + std::to_string(r);
+        return false;
     }
     return true;
 }
@@ -962,13 +984,23 @@ void publish_pose(const XrView views[2], const XrViewState& vs, const XrFrameSta
     anland_xr_pose p{};
     p.sample_ns = now_ns();
     p.period_ns = fs.predictedDisplayPeriod > 0 ? (uint64_t)fs.predictedDisplayPeriod : 0;
-    p.quat[0] = views[0].pose.orientation.x;
-    p.quat[1] = views[0].pose.orientation.y;
-    p.quat[2] = views[0].pose.orientation.z;
-    p.quat[3] = views[0].pose.orientation.w;
-    p.pos[0] = views[0].pose.position.x;
-    p.pos[1] = views[0].pose.position.y;
-    p.pos[2] = views[0].pose.position.z;
+    // The guest wants the head, i.e. the point between the eyes: it adds half
+    // the IPD per eye itself.
+    const XrQuaternionf& a = views[0].pose.orientation;
+    const XrQuaternionf& b = views[1].pose.orientation;
+    const double s = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0.0f ? -1.0 : 1.0;
+    double q[4] = {a.x + s * b.x, a.y + s * b.y, a.z + s * b.z, a.w + s * b.w};
+    const double n = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    for (int i = 0; i < 4; i++) p.quat[i] = n > 1e-6 ? q[i] / n : (i == 3 ? 1.0 : 0.0);
+    p.pos[0] = 0.5 * (views[0].pose.position.x + views[1].pose.position.x);
+    p.pos[1] = 0.5 * (views[0].pose.position.y + views[1].pose.position.y);
+    p.pos[2] = 0.5 * (views[0].pose.position.z + views[1].pose.position.z);
+    for (int e = 0; e < 2; e++) {
+        p.eye_fov[e][0] = tanf(views[e].fov.angleLeft);
+        p.eye_fov[e][1] = tanf(views[e].fov.angleRight);
+        p.eye_fov[e][2] = tanf(views[e].fov.angleUp);
+        p.eye_fov[e][3] = tanf(views[e].fov.angleDown);
+    }
     const double dx = views[0].pose.position.x - views[1].pose.position.x;
     const double dy = views[0].pose.position.y - views[1].pose.position.y;
     const double dz = views[0].pose.position.z - views[1].pose.position.z;
@@ -1058,8 +1090,23 @@ void frame_loop() {
     uint64_t frames = 0;
     uint64_t t_start = now_ns();
     bool clock_logged = false;
+    uint64_t exit_deadline = 0;
 
-    while (!g_stop && !g_exit) {
+    while (!g_exit) {
+        if (g_stop) {
+            // Leave the way the spec wants it: ask, keep the frames coming until
+            // the runtime says STOPPING. Bounded, the UI thread waits for us.
+            if (!g_running) break;
+            if (!exit_deadline) {
+                XrResult r = f.RequestExitSession(g_session);
+                LOGI("xrRequestExitSession -> %d", r);
+                if (XR_FAILED(r)) break;
+                exit_deadline = now_ns() + 500ull * 1000 * 1000;
+            } else if (now_ns() > exit_deadline) {
+                LOGW("runtime did not stop the session in time");
+                break;
+            }
+        }
         poll_events();
         if (!g_running) {
             usleep(10 * 1000);
@@ -1170,10 +1217,7 @@ void frame_loop() {
         }
     }
 
-    if (g_running) {
-        f.EndSession(g_session);
-        g_running = false;
-    }
+    g_running = false;
     LOGI("frame loop left after %llu frames", (unsigned long long)frames);
 }
 
@@ -1196,6 +1240,58 @@ bool choose_dir(const std::string& dir, const std::string& fallback, std::string
     }
     *err = "no writable runtime dir: " + why;
     return false;
+}
+
+// Undo everything bridge_main() set up, whatever it got to, so that the next
+// Activity in this process starts from zero. Runs on the bridge thread.
+void teardown() {
+    // Destroying the session/instance takes swapchain, spaces and actions along.
+    if (g_session != XR_NULL_HANDLE && f.DestroySession) f.DestroySession(g_session);
+    if (g_instance != XR_NULL_HANDLE) {
+        auto destroy = f.DestroyInstance
+            ? f.DestroyInstance
+            : (PFN_xrDestroyInstance)oxr::proc(g_instance, "xrDestroyInstance");
+        if (destroy) LOGI("xrDestroyInstance -> %d", destroy(g_instance));
+    }
+    f = XrFn{};
+    g_session = XR_NULL_HANDLE;
+    g_instance = XR_NULL_HANDLE;
+    g_system = XR_NULL_SYSTEM_ID;
+    g_ref_space = XR_NULL_HANDLE;
+    g_swapchain = XR_NULL_HANDLE;
+    g_sw_images.clear();
+    g_action_set = XR_NULL_HANDLE;
+    g_hands[0] = Hand{};
+    g_hands[1] = Hand{};
+    g_running = false;
+    g_exit = false;
+    g_readback_done = false;
+    g_renderer = Renderer{};  // its GL names die with the context below
+
+    // The display itself is shared with the app's own UI: no eglTerminate.
+    if (g_egl_dpy != EGL_NO_DISPLAY) {
+        eglMakeCurrent(g_egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (g_egl_surf != EGL_NO_SURFACE) eglDestroySurface(g_egl_dpy, g_egl_surf);
+        if (g_egl_ctx != EGL_NO_CONTEXT) eglDestroyContext(g_egl_dpy, g_egl_ctx);
+    }
+    g_egl_surf = EGL_NO_SURFACE;
+    g_egl_ctx = EGL_NO_CONTEXT;
+    g_egl_dpy = EGL_NO_DISPLAY;
+
+    g_pose_writer.close_block();
+    g_input_writer.close_block();
+    oxr::loader_reset();
+}
+
+// The runtime ended the session on its own (user quit from the universal menu):
+// close the Activity too, or the next launch only brings a dead one to front.
+void finish_activity(JNIEnv* env) {
+    if (!env || !g_activity) return;
+    jclass cls = env->GetObjectClass(g_activity);
+    jmethodID m = env->GetMethodID(cls, "onBridgeExit", "()V");
+    if (m) env->CallVoidMethod(g_activity, m);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(cls);
 }
 
 bool bridge_main(std::string* err) {
@@ -1229,6 +1325,7 @@ void run_bridge(std::string dir, std::string fallback) {
     // So both calls have to happen here.
     if (!oxr::loader_init(g_vm, g_activity, &err)) {
         LOGE("loader: %s", err.c_str());
+        oxr::loader_reset();
         g_started = false;
         if (attached) g_vm->DetachCurrentThread();
         return;
@@ -1243,8 +1340,22 @@ void run_bridge(std::string dir, std::string fallback) {
         LOGE("bridge failed: %s", err.c_str());
     }
 
+    const bool runtime_quit = g_exit && !g_stop;
+    teardown();
+    if (runtime_quit) finish_activity(env);
     g_started = false;
     if (attached) g_vm->DetachCurrentThread();
+}
+
+// Stop the bridge thread and drop the Activity it was bound to (UI thread).
+void stop_bridge(JNIEnv* env) {
+    g_stop = true;
+    if (g_thread.joinable()) g_thread.join();
+    if (g_activity) {
+        env->DeleteGlobalRef(g_activity);
+        g_activity = nullptr;
+    }
+    g_started = false;
 }
 
 }  // namespace
@@ -1254,7 +1365,9 @@ void run_bridge(std::string dir, std::string fallback) {
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_anlandnext_questvr_QuestVrActivity_nativeCreate(JNIEnv* env, jclass, jobject activity,
                                                          jstring dir_j, jstring fallback_j) {
-    if (g_started) return env->NewStringUTF("already running");
+    // A quick relaunch creates the new Activity before the old one is destroyed:
+    // the newest one owns the bridge. Also joins a thread that ended by itself.
+    stop_bridge(env);
 
     const char* d = dir_j ? env->GetStringUTFChars(dir_j, nullptr) : nullptr;
     const char* fb = fallback_j ? env->GetStringUTFChars(fallback_j, nullptr) : nullptr;
@@ -1264,7 +1377,7 @@ Java_com_anlandnext_questvr_QuestVrActivity_nativeCreate(JNIEnv* env, jclass, jo
     if (fb) env->ReleaseStringUTFChars(fallback_j, fb);
 
     if (g_vm == nullptr) env->GetJavaVM(&g_vm);
-    if (g_activity == nullptr) g_activity = env->NewGlobalRef(activity);
+    g_activity = env->NewGlobalRef(activity);
 
     g_stop = false;
     g_started = true;
@@ -1280,12 +1393,8 @@ Java_com_anlandnext_questvr_QuestVrActivity_nativeSetActive(JNIEnv*, jclass, jbo
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_anlandnext_questvr_QuestVrActivity_nativeDestroy(JNIEnv* env, jclass) {
-    g_stop = true;
-    if (g_thread.joinable()) g_thread.join();
-    if (g_activity) {
-        env->DeleteGlobalRef(g_activity);
-        g_activity = nullptr;
-    }
-    g_started = false;
+Java_com_anlandnext_questvr_QuestVrActivity_nativeDestroy(JNIEnv* env, jclass, jobject activity) {
+    // late onDestroy of an Activity that a newer one has already replaced
+    if (!g_activity || !env->IsSameObject(g_activity, activity)) return;
+    stop_bridge(env);
 }

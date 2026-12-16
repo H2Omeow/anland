@@ -84,6 +84,20 @@ static void test_display(void) {
     CHECK(nearly(in.ipd, out.ipd), "ipd %.6f != %.6f", in.ipd, out.ipd);
     CHECK(nearly(in.render_scale, out.render_scale), "render_scale");
 
+    /* no right-eye keys of its own: both eyes share one frustum */
+    double eye[4];
+    anland_xr_display_eye_fov(&in, 1, eye);
+    CHECK(nearly(eye[0], out.fov_left) && nearly(eye[3], out.fov_bottom), "right eye fallback");
+    in.fov_r_left = -0.9;
+    in.fov_r_right = 1.3;
+    in.fov_r_top = 1.0;
+    in.fov_r_bottom = -1.1;
+    anland_xr_display_eye_fov(&in, 1, eye);
+    CHECK(nearly(eye[0], -0.9) && nearly(eye[1], 1.3) && nearly(eye[2], 1.0) &&
+          nearly(eye[3], -1.1), "right eye frustum");
+    anland_xr_display_eye_fov(&in, 0, eye);
+    CHECK(nearly(eye[0], out.fov_left), "left eye frustum");
+
     /* a missing key must keep the caller's value, not zero the struct */
     struct anland_xr_display part;
     anland_xr_display_defaults(&part);

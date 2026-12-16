@@ -179,7 +179,7 @@ final class AwlClient {
         }
     }
 
-    /** Controller state push (ONEWAY). Layout: n, then n ints —
+    /** Controller state push (ONEWAY). Parcel: n, then the n ints of vals —
      *  per controller 9: present, buttons, trigger, grip, stickX, stickY,
      *  trackpadX, trackpadY, padPressed (floats as ×10000 ints, see
      *  awl_xr_set_input in the daemon). */

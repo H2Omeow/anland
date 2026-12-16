@@ -302,6 +302,20 @@ Rules the daemon applies:
 - The file is read `O_RDONLY` and never created by the daemon — the provider
   owns its lifetime. Delete it to switch back to 3DoF for good.
 
+A provider that knows the headset's real optics can also fill
+`blk->pose.eye_fov[2][4]` — the frustum of each eye (`[0]` = left) as tangents
+left, right, top, bottom. The daemon copies it into the display file as
+`fov_*` (left eye) and `fov_r_*` (right eye), and the driver hands each eye its
+own projection; a headset's eyes mirror each other, so one shared frustum
+squashes the image towards the nose. All zero means "unknown" and both eyes keep
+the configured `fov_*`. The field was appended to the block, so older providers
+and readers keep working without a wire version bump.
+
+The block is a seqlock. Use `anland_xr_seq_begin()` / `anland_xr_seq_end()`
+rather than storing `seq` yourself: on ARM the helpers add the fences that keep
+the body stores inside the odd window, and without them a torn body can look
+stable to a reader.
+
 The same trick works one level down: if something writes real per-controller
 poses into `anland-xr-input` (`c[i].quat`/`c[i].pos` non-identity), the driver
 uses them instead of the head-plus-shoulder fallback.

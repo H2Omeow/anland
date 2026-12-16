@@ -147,7 +147,11 @@ bool read_display(anland_xr_display* out) {
     size_t n = ::fread(buf, 1, sizeof(buf) - 1, f);
     ::fclose(f);
     buf[n] = 0;
-    return anland_xr_display_parse(buf, out) == 0;
+    /* parse into a copy: a rejected file must not leave half its values behind */
+    anland_xr_display d = *out;
+    if (anland_xr_display_parse(buf, &d) != 1) return false;
+    *out = d;
+    return true;
 }
 
 /* small quaternion helpers, HC layout [x,y,z,w] */
@@ -204,6 +208,11 @@ struct Tracking {
         }
     }
 
+    anland_xr_display display_snapshot() {
+        std::lock_guard<std::mutex> lk(lock);
+        return display;
+    }
+
     bool pose_fresh() {
         std::lock_guard<std::mutex> lk(lock);
         return have_pose && pose_age_ns < 250ull * 1000ull * 1000ull;
@@ -235,7 +244,7 @@ public:
     EVRInitError Activate(uint32_t unObjectId) override {
         object_id_ = unObjectId;
         const PropertyContainerHandle_t c = VRProperties()->TrackedDeviceToPropertyContainer((TrackedDeviceIndex_t)unObjectId);
-        const anland_xr_display& d = g_tracking.display;
+        const anland_xr_display d = g_tracking.display_snapshot();
 
         VRProperties()->SetStringProperty(c, Prop_TrackingSystemName_String, "anland");
         VRProperties()->SetStringProperty(c, Prop_ModelNumber_String, "anland xr");
@@ -272,6 +281,7 @@ public:
 
         log_("HMD activated: id=%u %ux%u/eye @%.1f Hz mode=%u ipd=%.1fmm",
              unObjectId, d.eye_width, d.eye_height, d.refresh_hz, d.mode, d.ipd * 1000.0);
+        ipd_ = d.ipd;
         active_ = true;
         return VRInitError_None;
     }
@@ -327,7 +337,7 @@ public:
     /* ---- IVRDisplayComponent ---- */
 
     void GetWindowBounds(int32_t* x, int32_t* y, uint32_t* w, uint32_t* h) override {
-        const anland_xr_display& d = g_tracking.display;
+        const anland_xr_display d = g_tracking.display_snapshot();
         if (x) *x = 0;
         if (y) *y = 0;
         if (w) *w = d.mode == ANLAND_XR_MODE_SBS_H ? d.eye_width * 2 : d.eye_width;
@@ -341,27 +351,50 @@ public:
     bool IsDisplayRealDisplay() override { return false; }
 
     void GetRecommendedRenderTargetSize(uint32_t* w, uint32_t* h) override {
-        const anland_xr_display& d = g_tracking.display;
+        const anland_xr_display d = g_tracking.display_snapshot();
         if (w) *w = d.eye_width;
         if (h) *h = d.eye_height;
     }
 
     void GetEyeOutputViewport(EVREye eye, uint32_t* x, uint32_t* y,
                               uint32_t* w, uint32_t* h) override {
-        const anland_xr_display& d = g_tracking.display;
+        const anland_xr_display d = g_tracking.display_snapshot();
         if (x) *x = (d.mode == ANLAND_XR_MODE_SBS_H && eye == Eye_Right) ? d.eye_width : 0;
         if (y) *y = (d.mode == ANLAND_XR_MODE_SBS_V && eye == Eye_Right) ? d.eye_height : 0;
         if (w) *w = d.eye_width;
         if (h) *h = d.eye_height;
     }
 
-    void GetProjectionRaw(EVREye, float* left, float* right, float* top,
+    void GetProjectionRaw(EVREye eye, float* left, float* right, float* top,
                           float* bottom) override {
-        const anland_xr_display& d = g_tracking.display;
-        if (left) *left = (float)-d.fov_left;
-        if (right) *right = (float)d.fov_right;
-        if (top) *top = (float)-d.fov_top;     /* OpenVR: top is negative */
-        if (bottom) *bottom = (float)d.fov_bottom;
+        const anland_xr_display d = g_tracking.display_snapshot();
+        const HmdRect2_t r = eye_rect(d, eye);
+        if (left) *left = r.vTopLeft.v[0];
+        if (right) *right = r.vBottomRight.v[0];
+        if (top) *top = r.vTopLeft.v[1];
+        if (bottom) *bottom = r.vBottomRight.v[1];
+    }
+
+    /** Tell a running SteamVR that the daemon changed the geometry. */
+    void apply_display(const anland_xr_display& d) {
+        if (!active_) return;
+        IVRServerDriverHost* host = VRServerDriverHost();
+        host->SetDisplayProjectionRaw(object_id_, eye_rect(d, Eye_Left), eye_rect(d, Eye_Right));
+        host->SetRecommendedRenderTargetSize(object_id_, d.eye_width, d.eye_height);
+    }
+
+    /** Follow the headset's IPD (the pose block carries it; 0 = unknown). */
+    void apply_ipd(double ipd) {
+        if (!active_ || ipd < 0.04 || ipd > 0.09 || fabs(ipd - ipd_) < 1e-4) return;
+        ipd_ = ipd;
+        const PropertyContainerHandle_t c =
+            VRProperties()->TrackedDeviceToPropertyContainer((TrackedDeviceIndex_t)object_id_);
+        VRProperties()->SetFloatProperty(c, Prop_UserIpdMeters_Float, (float)ipd);
+        HmdMatrix34_t l{}, r{};
+        for (int i = 0; i < 3; i++) l.m[i][i] = r.m[i][i] = 1.0f;
+        l.m[0][3] = (float)(-ipd * 0.5);
+        r.m[0][3] = (float)(ipd * 0.5);
+        VRServerDriverHost()->SetDisplayEyeToHead(object_id_, l, r);
     }
 
     /** Identity: the daemon applies the lens distortion itself (that is the
@@ -384,8 +417,21 @@ public:
     TrackedDeviceIndex_t tracked_index() const { return (TrackedDeviceIndex_t)object_id_; }
 
 private:
+    /** The wire format is +y up, OpenVR's raw projection is +y down. */
+    static HmdRect2_t eye_rect(const anland_xr_display& d, EVREye eye) {
+        double f[4]; /* left, right, top, bottom */
+        anland_xr_display_eye_fov(&d, eye == Eye_Right ? 1 : 0, f);
+        HmdRect2_t r;
+        r.vTopLeft.v[0] = (float)f[0];
+        r.vTopLeft.v[1] = (float)-f[2];
+        r.vBottomRight.v[0] = (float)f[1];
+        r.vBottomRight.v[1] = (float)-f[3];
+        return r;
+    }
+
     uint32_t object_id_ = k_unTrackedDeviceIndexInvalid;
     bool active_ = false;
+    double ipd_ = 0.0; /* last value handed to SteamVR */
 };
 
 /* ------------------------------------------------------------------------- */
@@ -406,12 +452,15 @@ public:
         VRProperties()->SetStringProperty(c, Prop_ModelNumber_String, "anland controller");
         VRProperties()->SetStringProperty(c, Prop_SerialNumber_String, serial_.c_str());
         VRProperties()->SetStringProperty(c, Prop_ManufacturerName_String, "anland");
-        VRProperties()->SetStringProperty(c, Prop_RenderModelName_String, "vr_controller_vive_1_5");
+        VRProperties()->SetStringProperty(c, Prop_RenderModelName_String,
+            right ? "oculus_quest2_controller_right" : "oculus_quest2_controller_left");
         VRProperties()->SetStringProperty(c, Prop_RegisteredDeviceType_String, "anland/controller");
-        /* vive_controller is the simplest profile with trigger + trackpad +
-         * grip + menu; anything the Android pad does not have simply never
-         * changes. */
-        VRProperties()->SetStringProperty(c, Prop_ControllerType_String, "vive_controller");
+        /* The Touch profile SteamVR ships has exactly what both sources deliver:
+         * stick, trigger, grip, A/B on the right and X/Y on the left. Its path
+         * has to be given: without it SteamVR looks for one named "anland". */
+        VRProperties()->SetStringProperty(c, Prop_ControllerType_String, "oculus_touch");
+        VRProperties()->SetStringProperty(c, Prop_InputProfilePath_String,
+                                          "{oculus}/input/touch_profile.json");
         VRProperties()->SetInt32Property(c, Prop_ControllerRoleHint_Int32,
             (int32_t)(right ? TrackedControllerRole_RightHand
                             : TrackedControllerRole_LeftHand));
@@ -422,25 +471,25 @@ public:
         VRProperties()->SetBoolProperty(c, Prop_DeviceCanPowerOff_Bool, false);
         VRProperties()->SetBoolProperty(c, Prop_ContainsProximitySensor_Bool, false);
 
-        /* components expected by the vive_controller input profile */
+        /* components of the oculus_touch input profile */
         IVRDriverInput* in = VRDriverInput();
         if (in) {
-            in->CreateBooleanComponent(c, "/input/trigger/click", &h_trigger_click_);
+            in->CreateBooleanComponent(c, "/input/trigger/touch", &h_trigger_touch_);
             in->CreateScalarComponent(c, "/input/trigger/value", &h_trigger_,
                                       VRScalarType_Absolute, VRScalarUnits_NormalizedOneSided);
-            in->CreateBooleanComponent(c, "/input/grip/click", &h_grip_click_);
+            in->CreateBooleanComponent(c, "/input/grip/touch", &h_grip_touch_);
             in->CreateScalarComponent(c, "/input/grip/value", &h_grip_,
                                       VRScalarType_Absolute, VRScalarUnits_NormalizedOneSided);
-            in->CreateScalarComponent(c, "/input/trackpad/x", &h_pad_x_,
+            in->CreateScalarComponent(c, "/input/joystick/x", &h_stick_x_,
                                       VRScalarType_Absolute, VRScalarUnits_NormalizedTwoSided);
-            in->CreateScalarComponent(c, "/input/trackpad/y", &h_pad_y_,
+            in->CreateScalarComponent(c, "/input/joystick/y", &h_stick_y_,
                                       VRScalarType_Absolute, VRScalarUnits_NormalizedTwoSided);
-            in->CreateBooleanComponent(c, "/input/trackpad/click", &h_pad_click_);
-            in->CreateBooleanComponent(c, "/input/trackpad/touch", &h_pad_touch_);
+            in->CreateBooleanComponent(c, "/input/joystick/click", &h_stick_click_);
+            in->CreateBooleanComponent(c, "/input/joystick/touch", &h_stick_touch_);
             in->CreateBooleanComponent(c, "/input/system/click", &h_system_);
-            in->CreateBooleanComponent(c, "/input/menu/click", &h_menu_);
-            in->CreateBooleanComponent(c, "/input/a/click", &h_a_);
-            in->CreateBooleanComponent(c, "/input/b/click", &h_b_);
+            /* the wire shares one bit pair: A/B on the right hand, X/Y on the left */
+            in->CreateBooleanComponent(c, right ? "/input/a/click" : "/input/x/click", &h_a_);
+            in->CreateBooleanComponent(c, right ? "/input/b/click" : "/input/y/click", &h_b_);
             in->CreateHapticComponent(c, "/output/haptic", &h_haptic_);
         }
         active_ = true;
@@ -521,19 +570,26 @@ public:
         const uint32_t b = present ? c.buttons : 0;
 
         if (h_trigger_) d->UpdateScalarComponent(h_trigger_, present ? c.trigger : 0.f, 0.0);
-        if (h_trigger_click_)
-            d->UpdateBooleanComponent(h_trigger_click_, present && (b & ANLAND_XR_BTN_TRIGGER_CLICK) != 0, 0.0);
+        if (h_trigger_touch_)
+            d->UpdateBooleanComponent(h_trigger_touch_, present && (b & ANLAND_XR_BTN_TRIGGER_CLICK) != 0, 0.0);
         if (h_grip_) d->UpdateScalarComponent(h_grip_, present ? c.grip : 0.f, 0.0);
-        if (h_grip_click_)
-            d->UpdateBooleanComponent(h_grip_click_, present && (b & ANLAND_XR_BTN_GRIP_CLICK) != 0, 0.0);
-        if (h_pad_x_) d->UpdateScalarComponent(h_pad_x_, present ? c.trackpad_x : 0.f, 0.0);
-        if (h_pad_y_) d->UpdateScalarComponent(h_pad_y_, present ? c.trackpad_y : 0.f, 0.0);
-        if (h_pad_click_)
-            d->UpdateBooleanComponent(h_pad_click_, present && (b & ANLAND_XR_BTN_STICK_CLICK) != 0, 0.0);
-        if (h_pad_touch_)
-            d->UpdateBooleanComponent(h_pad_touch_, present && c.pad_pressed > 0.5f, 0.0);
-        if (h_system_) d->UpdateBooleanComponent(h_system_, present && (b & ANLAND_XR_BTN_SYSTEM) != 0, 0.0);
-        if (h_menu_) d->UpdateBooleanComponent(h_menu_, present && (b & ANLAND_XR_BTN_MENU) != 0, 0.0);
+        if (h_grip_touch_)
+            d->UpdateBooleanComponent(h_grip_touch_, present && (b & ANLAND_XR_BTN_GRIP_CLICK) != 0, 0.0);
+        /* the stick is the stick; a pad's second stick (trackpad_*) only fills
+         * in while the first one rests */
+        float sx = present ? c.stick_x : 0.f, sy = present ? c.stick_y : 0.f;
+        if (present && fabsf(sx) + fabsf(sy) < 0.05f) { sx = c.trackpad_x; sy = c.trackpad_y; }
+        const bool sclick = present && (b & ANLAND_XR_BTN_STICK_CLICK) != 0;
+        if (h_stick_x_) d->UpdateScalarComponent(h_stick_x_, sx, 0.0);
+        if (h_stick_y_) d->UpdateScalarComponent(h_stick_y_, sy, 0.0);
+        if (h_stick_click_) d->UpdateBooleanComponent(h_stick_click_, sclick, 0.0);
+        if (h_stick_touch_)
+            d->UpdateBooleanComponent(h_stick_touch_,
+                sclick || fabsf(sx) + fabsf(sy) >= 0.05f || (present && c.pad_pressed > 0.5f), 0.0);
+        /* Touch has one such button: SteamVR's profile calls it "system" */
+        if (h_system_)
+            d->UpdateBooleanComponent(h_system_,
+                present && (b & (ANLAND_XR_BTN_SYSTEM | ANLAND_XR_BTN_MENU)) != 0, 0.0);
         if (h_a_) d->UpdateBooleanComponent(h_a_, present && (b & ANLAND_XR_BTN_A) != 0, 0.0);
         if (h_b_) d->UpdateBooleanComponent(h_b_, present && (b & ANLAND_XR_BTN_B) != 0, 0.0);
     }
@@ -548,15 +604,14 @@ private:
     bool active_ = false;
 
     VRInputComponentHandle_t h_trigger_ = k_ulInvalidInputComponentHandle;
-    VRInputComponentHandle_t h_trigger_click_ = k_ulInvalidInputComponentHandle;
+    VRInputComponentHandle_t h_trigger_touch_ = k_ulInvalidInputComponentHandle;
     VRInputComponentHandle_t h_grip_ = k_ulInvalidInputComponentHandle;
-    VRInputComponentHandle_t h_grip_click_ = k_ulInvalidInputComponentHandle;
-    VRInputComponentHandle_t h_pad_x_ = k_ulInvalidInputComponentHandle;
-    VRInputComponentHandle_t h_pad_y_ = k_ulInvalidInputComponentHandle;
-    VRInputComponentHandle_t h_pad_click_ = k_ulInvalidInputComponentHandle;
-    VRInputComponentHandle_t h_pad_touch_ = k_ulInvalidInputComponentHandle;
+    VRInputComponentHandle_t h_grip_touch_ = k_ulInvalidInputComponentHandle;
+    VRInputComponentHandle_t h_stick_x_ = k_ulInvalidInputComponentHandle;
+    VRInputComponentHandle_t h_stick_y_ = k_ulInvalidInputComponentHandle;
+    VRInputComponentHandle_t h_stick_click_ = k_ulInvalidInputComponentHandle;
+    VRInputComponentHandle_t h_stick_touch_ = k_ulInvalidInputComponentHandle;
     VRInputComponentHandle_t h_system_ = k_ulInvalidInputComponentHandle;
-    VRInputComponentHandle_t h_menu_ = k_ulInvalidInputComponentHandle;
     VRInputComponentHandle_t h_a_ = k_ulInvalidInputComponentHandle;
     VRInputComponentHandle_t h_b_ = k_ulInvalidInputComponentHandle;
     VRInputComponentHandle_t h_haptic_ = k_ulInvalidInputComponentHandle;
@@ -574,12 +629,11 @@ public:
 
         /* geometry comes from the daemon; retry briefly —the daemon writes it
          * at startup, and SteamVR may win the race after a reboot */
+        anland_xr_display_defaults(&g_tracking.display);
         for (int i = 0; i < 50; i++) {
             if (read_display(&g_tracking.display)) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
-        if (g_tracking.display.eye_width == 0)
-            anland_xr_display_defaults(&g_tracking.display);
         log_("display: %ux%u/eye mode=%u %.1f Hz ipd=%.1fmm",
              g_tracking.display.eye_width, g_tracking.display.eye_height,
              g_tracking.display.mode, g_tracking.display.refresh_hz,
@@ -623,6 +677,7 @@ public:
         /* poses: push only when we have data (a stale HMD reads as "not
          * tracking", which parks games in their loading screen) */
         if (hmd_ && g_tracking.have_pose) {
+            hmd_->apply_ipd(g_tracking.pose.ipd);
             DriverPose_t p = hmd_->GetPose();
             VRServerDriverHost()->TrackedDevicePoseUpdated(hmd_->tracked_index(),
                 p, sizeof(DriverPose_t));
@@ -649,9 +704,12 @@ public:
         /* the daemon rewrites the display file on every XR config change */
         if (++display_poll_ % 60 == 0) {
             anland_xr_display d = g_tracking.display;
-            if (read_display(&d)) {
-                std::lock_guard<std::mutex> lk(g_tracking.lock);
-                g_tracking.display = d;
+            if (read_display(&d) && memcmp(&d, &g_tracking.display, sizeof(d)) != 0) {
+                {
+                    std::lock_guard<std::mutex> lk(g_tracking.lock);
+                    g_tracking.display = d;
+                }
+                if (hmd_) hmd_->apply_display(d);
             }
         }
     }

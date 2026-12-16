@@ -2624,7 +2624,7 @@ static binder_status_t host_on_transact(AIBinder* binder, transaction_code_t cod
             return STATUS_BAD_VALUE;
         if (n < 0 || n > 63) return STATUS_BAD_VALUE;
         int32_t ints[64];
-        ints[0] = n;
+        ints[0] = n / 9;   /* controllers: the parcel counts ints, 9 per controller */
         for (int32_t i = 0; i < n; i++)
             if (AParcel_readInt32(in, &ints[i + 1]) != STATUS_OK) return STATUS_BAD_VALUE;
         const uint64_t id = (uint64_t)id64;

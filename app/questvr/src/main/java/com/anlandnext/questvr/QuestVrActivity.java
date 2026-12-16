@@ -65,8 +65,13 @@ public class QuestVrActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        nativeDestroy();
+        nativeDestroy(this);
         super.onDestroy();
+    }
+
+    /** Called from the bridge thread when the runtime ended the session. */
+    private void onBridgeExit() {
+        runOnUiThread(this::finish);
     }
 
     /** Starts the OpenXR thread; returns a one-line status for the panel. */
@@ -76,5 +81,6 @@ public class QuestVrActivity extends Activity {
     /** Focus follow: the runtime also pauses the session, this only stops drawing. */
     private static native void nativeSetActive(boolean active);
 
-    private static native void nativeDestroy();
+    /** Stops the bridge, unless a newer Activity has taken it over. */
+    private static native void nativeDestroy(Activity activity);
 }

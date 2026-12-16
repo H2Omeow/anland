@@ -7,7 +7,7 @@ into the blocks `xr/driver` reads:
 
 | file | writer | meaning |
 | --- | --- | --- |
-| `anland-xr-pose-ext` | this app | head pose, `CLOCK_MONOTONIC` sample time, IPD |
+| `anland-xr-pose-ext` | this app | head pose (the midpoint of the two eye poses), `CLOCK_MONOTONIC` sample time, IPD, each eye's frustum (`eye_fov`) |
 | `anland-xr-input-ext` | this app | both Touch controllers: grip pose, trigger/squeeze as floats, click bits, thumbstick, A/B/X/Y, menu |
 
 Both live in the app private dir (`files/awl`). The daemon cannot be given a
@@ -91,6 +91,22 @@ adb exec-out run-as com.anlandnext.questvr cat files/awl/anland-xr-input-ext > /
 `present=0` on a controller simply means `LocateSpace` had no valid pose (the
 controller was asleep on the table); the driver then falls back to head pose +
 shoulder offset for that hand.
+
+## Leaving and coming back
+
+Quitting from the system menu ends the session (`xrRequestExitSession` →
+`STOPPING` → `xrEndSession`), destroys the session and the instance, drops the
+EGL context and finishes the activity. The loader forgets the negotiated runtime
+at that point, so starting the app again in the same process builds everything
+from scratch instead of reusing a dead instance.
+
+## Controllers
+
+The action set is attached to the session right after the action spaces are
+created. Without `xrAttachSessionActionSets`, `xrSyncActions` fails with
+`XR_ERROR_ACTIONSET_NOT_ATTACHED` and the input block stays at `present=0` with
+no buttons — which is what builds before this fix published. Controller input has
+been checked by code review and the wire test only, not yet on a headset.
 
 ## Limits (v1)
 

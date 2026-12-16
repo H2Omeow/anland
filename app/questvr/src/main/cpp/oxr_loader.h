@@ -42,6 +42,10 @@ namespace oxr {
 /** Loads Meta's runtime, negotiates, and delivers vm/activity to it. */
 bool loader_init(JavaVM* vm, jobject activity, std::string* err);
 
+/** Forgets the negotiated runtime (after xrDestroyInstance), so the next
+ *  loader_init() runs the whole bootstrap again on its own thread. */
+void loader_reset();
+
 /** Runtime-wide dispatch (valid before an instance exists when instance is null). */
 PFN_xrVoidFunction proc(XrInstance instance, const char* name);
 

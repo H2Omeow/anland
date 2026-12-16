@@ -124,7 +124,20 @@ struct anland_xr_display {
     double fov_left, fov_right, fov_top, fov_bottom;
     double ipd;          /* metres, interpupillary distance */
     double render_scale; /* 1.0 = panel resolution */
+    /* Right eye frustum when it differs from the left one (a headset's eyes
+     * mirror each other). All zero = both eyes use fov_*. */
+    double fov_r_left, fov_r_right, fov_r_top, fov_r_bottom;
 };
+
+/* Frustum tangents of one eye (0 = left, 1 = right): left, right, top, bottom. */
+static inline void anland_xr_display_eye_fov(const struct anland_xr_display* d, int eye,
+                                             double out[4]) {
+    const int own = eye == 1 && d->fov_r_right > d->fov_r_left && d->fov_r_top > d->fov_r_bottom;
+    out[0] = own ? d->fov_r_left : d->fov_left;
+    out[1] = own ? d->fov_r_right : d->fov_right;
+    out[2] = own ? d->fov_r_top : d->fov_top;
+    out[3] = own ? d->fov_r_bottom : d->fov_bottom;
+}
 
 static inline void anland_xr_display_defaults(struct anland_xr_display* d) {
     memset(d, 0, sizeof(*d));
@@ -155,10 +168,15 @@ static inline void anland_xr_display_write(FILE* f, const struct anland_xr_displ
             "fov_right=%.6f\n"
             "fov_top=%.6f\n"
             "fov_bottom=%.6f\n"
+            "fov_r_left=%.6f\n"
+            "fov_r_right=%.6f\n"
+            "fov_r_top=%.6f\n"
+            "fov_r_bottom=%.6f\n"
             "ipd=%.6f\n"
             "render_scale=%.4f\n",
             d->version, d->mode, d->eye_width, d->eye_height, d->refresh_hz,
-            d->fov_left, d->fov_right, d->fov_top, d->fov_bottom, d->ipd,
+            d->fov_left, d->fov_right, d->fov_top, d->fov_bottom,
+            d->fov_r_left, d->fov_r_right, d->fov_r_top, d->fov_r_bottom, d->ipd,
             d->render_scale);
 }
 
@@ -189,6 +207,10 @@ static inline int anland_xr_display_parse(const char* text, struct anland_xr_dis
             else if (!strcmp(k, "fov_right")) d->fov_right = strtod(v, NULL);
             else if (!strcmp(k, "fov_top")) d->fov_top = strtod(v, NULL);
             else if (!strcmp(k, "fov_bottom")) d->fov_bottom = strtod(v, NULL);
+            else if (!strcmp(k, "fov_r_left")) d->fov_r_left = strtod(v, NULL);
+            else if (!strcmp(k, "fov_r_right")) d->fov_r_right = strtod(v, NULL);
+            else if (!strcmp(k, "fov_r_top")) d->fov_r_top = strtod(v, NULL);
+            else if (!strcmp(k, "fov_r_bottom")) d->fov_r_bottom = strtod(v, NULL);
             else if (!strcmp(k, "ipd")) d->ipd = strtod(v, NULL);
             else if (!strcmp(k, "render_scale")) d->render_scale = strtod(v, NULL);
         }
@@ -216,6 +238,9 @@ struct anland_xr_pose {
     double ipd;           /* metres, 0 = use the display value */
     uint32_t tracking;    /* 1 = 3DoF valid, 0 = no head tracking */
     uint32_t reserved;
+    /* Optional, external provider → daemon: the headset's own frustum per eye
+     * ([0] = left) as tangents left, right, top, bottom. All zero = unknown. */
+    float eye_fov[2][4];
 };
 
 struct anland_xr_pose_block {
@@ -261,12 +286,17 @@ struct anland_xr_input_block {
 /* seqlock helpers (the same inline code on both sides)                */
 /* ------------------------------------------------------------------ */
 
+/* The fences matter on ARM: acquire/release on `seq` alone does not stop the
+ * body copy from sinking below the second sample, nor the body stores from
+ * rising above the odd one. Either would let a torn body look stable. */
 static inline uint32_t anland_xr_seq_read(const volatile uint32_t* seq) {
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     return __atomic_load_n(seq, __ATOMIC_ACQUIRE);
 }
 
 static inline void anland_xr_seq_begin(volatile uint32_t* seq) {
-    __atomic_store_n(seq, anland_xr_seq_read(seq) + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(seq, anland_xr_seq_read(seq) + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
 }
 
 static inline void anland_xr_seq_end(volatile uint32_t* seq) {
