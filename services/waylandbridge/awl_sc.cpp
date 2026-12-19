@@ -173,6 +173,12 @@ static void sample_crop_rect(int t, double u0, double v0, double su, double sv,
 
 /* ---------------- API level / dlsym ---------------- */
 
+/* The callback typedef itself only exists in NDK headers that also declare
+ * the function (r29+). The function is resolved with dlsym below, so an older
+ * NDK just needs the signature: void(void* context, int release_fence_fd). */
+#if !defined(__NDK_MAJOR__) || __NDK_MAJOR__ < 29
+typedef void (*ASurfaceTransaction_OnBufferRelease)(void* context, int release_fence_fd);
+#endif
 typedef void (*ASurfaceTransaction_setBufferWithRelease_fn)(
     ASurfaceTransaction*, ASurfaceControl*, AHardwareBuffer*, int, void*,
     ASurfaceTransaction_OnBufferRelease);

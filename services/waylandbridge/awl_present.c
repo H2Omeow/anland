@@ -78,7 +78,12 @@ static void pres_answer(struct pres_fb* f, uint64_t when_ns, int discarded) {
         wp_presentation_feedback_send_presented(
                 f->res, 0u, sec, nsec, g_refresh_ns, 0u, seq, 0u);
     }
+    /* The caller owns f (it is off the list, or never was on it) and frees
+     * it: detach it from the resource first, or pres_fb_res_destroy would
+     * unlink an already unlinked node and free f a second time. */
+    wl_resource_set_user_data(f->res, NULL);
     wl_resource_destroy(f->res);
+    f->res = NULL;
 }
 
 /* Take every pending feedback object of one window off the list. Returns how
@@ -102,11 +107,14 @@ static int pres_take(uint64_t surface_id, struct pres_fb** out) {
 static void pres_fb_res_destroy(struct wl_resource* res) {
     struct pres_fb* f = wl_resource_get_user_data(res);
     if (!f) return;
+    /* Still pending (client went away before its frame was shown): unlink
+     * and free here. A node that pres_take already removed has NULL links
+     * (wl_list_remove clears them) and belongs to that caller. */
     pthread_mutex_lock(&g_lock);
-    wl_list_remove(&f->link);
+    const int linked = f->link.next != NULL;
+    if (linked) wl_list_remove(&f->link);
     pthread_mutex_unlock(&g_lock);
-    f->res = NULL;
-    free(f);
+    if (linked) free(f);
 }
 
 static void pres_feedback(struct wl_client* client, struct wl_resource* res,
@@ -132,6 +140,7 @@ static void pres_feedback(struct wl_client* client, struct wl_resource* res,
     if (!s) {
         /* unknown surface: no frame will ever be presented for it */
         pres_answer(f, pres_mono_ns(), 1);
+        free(f);
         return;
     }
 
@@ -143,7 +152,10 @@ static void pres_feedback(struct wl_client* client, struct wl_resource* res,
     if (pending >= AWL_PRES_MAX_PENDING) over = 1;
     else wl_list_insert(g_pending.prev, &f->link);
     pthread_mutex_unlock(&g_lock);
-    if (over) pres_answer(f, pres_mono_ns(), 1);
+    if (over) {
+        pres_answer(f, pres_mono_ns(), 1);
+        free(f);
+    }
 }
 
 static void pres_destroy(struct wl_client* client, struct wl_resource* res) {

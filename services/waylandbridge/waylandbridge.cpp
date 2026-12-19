@@ -83,10 +83,15 @@ static std::atomic<bool> g_cfg_xwayland_scale{true};
  * between detach and re-attach must not leave the window in the old
  * backend) and then hands the window to the configured one; detach clears
  * both. */
-static int backend_attach(uint64_t id, ANativeWindow* nw) {
+/* offscreen: the Surface is a bare buffer queue (OpenXR Android-surface
+ * swapchain, SurfaceTexture, ImageReader), not a SurfaceFlinger layer.
+ * ASurfaceControl_createFromWindow has no parent to hang layers under there,
+ * so such a window always takes the GL backend, whatever sc_enabled says. */
+static int backend_attach(uint64_t id, ANativeWindow* nw, bool offscreen = false) {
     awl_renderer_attach(id, nullptr);
     awl_sc_attach(id, nullptr);
     if (!nw) return 0;
+    if (offscreen) return awl_renderer_attach(id, nw);
     return g_cfg_sc.load(std::memory_order_relaxed) ? awl_sc_attach(id, nw)
                                                     : awl_renderer_attach(id, nw);
 }
@@ -147,6 +152,11 @@ static bool binder_plat_init(void) {
 
 #define AWL_BINDER_NAME "anland.host"
 #define AWL_PKG  "com.anlandnext"
+/* Headset bridge (app/questvr): an immersive OpenXR app that shows a window on
+ * a quad layer. The window's wayland client lives in a container under another
+ * uid, so the per-window ownership rule can never match it — it is trusted the
+ * same way as the host APK. */
+#define AWL_PKG_VR "com.anlandnext.questvr"
 #define AWL_WIN_ACT AWL_PKG "/com.anlandnext.awl.AwlWindowActivity"   /* libawl-merged (host APK ships no activity of its own) */
 
 /* binder transaction codes (agreed with the APP BinderProxy)
@@ -1285,7 +1295,19 @@ static awl_window_callbacks_t k_cbs = {
  * "xwayland_scale" (default true): apply the daemon zoom to XWayland resize
  * commands; toggled over CFG_GET/SET or by hand in config.json. */
 
-#define AWL_CFG_PATH "/data/adb/modules/anland-awl/config.json"
+#define AWL_CFG_DEFAULT "/data/adb/modules/anland-awl/config.json"
+/* ANLAND_CONFIG (absolute path): config file of a daemon started by hand,
+ * outside the module — e.g. on a headset, where runtime_dir points into a
+ * container's rootfs. First call is in main(), before any thread exists. */
+static const char* cfg_path(void) {
+    static const char* p = nullptr;
+    if (!p) {
+        const char* e = getenv("ANLAND_CONFIG");
+        p = (e && e[0] == '/') ? e : AWL_CFG_DEFAULT;
+    }
+    return p;
+}
+#define AWL_CFG_PATH cfg_path()
 
 static std::mutex g_cfg_lock;
 static int g_cfg_zoom = 100;       /* persisted mirror (real state lives in the logic layer's g_srv.zoom_pct) */
@@ -1990,7 +2012,7 @@ static void host_on_destroy(void* userData) {}
  * the very next call, and the scan is µs-scale (safe on the input hot path).
  * Same appId in ANY user passes (uid % 100000 — the same installed package
  * under another user/work profile). */
-static int lookup_app_uid(void) {
+static int lookup_app_uid(const char* want) {
     static bool open_failed_logged = false;
     FILE* f = fopen("/data/system/packages.list", "re");
     if (!f) {
@@ -2005,7 +2027,7 @@ static int lookup_app_uid(void) {
     while (fgets(line, sizeof line, f)) {
         char pkg[256];
         int u;
-        if (sscanf(line, "%255s %d", pkg, &u) == 2 && strcmp(pkg, AWL_PKG) == 0) {
+        if (sscanf(line, "%255s %d", pkg, &u) == 2 && strcmp(pkg, want) == 0) {
             uid = u;
             break;
         }
@@ -2014,7 +2036,7 @@ static int lookup_app_uid(void) {
     return uid;
 }
 
-/* Standing allowlist: root(0) / self / AWL_PKG's uid (any user). SURFACE
+/* Standing allowlist: root(0) / self / the uid of AWL_PKG or AWL_PKG_VR (any user). SURFACE
  * callers on this list host windows of wayland clients they did not spawn
  * (root container clients) — the per-window uid pass in the SURFACE handler
  * does not apply to them. */
@@ -2022,9 +2044,14 @@ static bool caller_allowlisted(void) {
     uid_t u = AIBinder_getCallingUid();
     if (u == 0 || u == (uid_t)getuid()) return true;   /* root / self */
 
-    int app_uid = lookup_app_uid();
-    return app_uid > 10000 &&
-        (u == (uid_t)app_uid || u % 100000 == (uid_t)(app_uid % 100000));
+    if (u < 10000) return false;   /* no app uid: skip the packages.list scan */
+    for (const char* pkg : {AWL_PKG, AWL_PKG_VR}) {
+        int app_uid = lookup_app_uid(pkg);
+        if (app_uid > 10000 &&
+            (u == (uid_t)app_uid || u % 100000 == (uid_t)(app_uid % 100000)))
+            return true;
+    }
+    return false;
 }
 
 /* Per-window ownership pass (the same rule as the SURFACE auth): a
@@ -2134,6 +2161,11 @@ static binder_status_t host_on_transact(AIBinder* binder, transaction_code_t cod
         /* trailing optional host (Activity instance id; older APKs lack this field → 0 = takes no part in evict decisions) */
         int64_t host = 0;
         (void)AParcel_readInt64(in, &host);
+        /* trailing optional flags (after host; absent → 0).
+         * bit0 AWL_SURFACE_F_OFFSCREEN: see backend_attach */
+        int32_t sflags = 0;
+        (void)AParcel_readInt32(in, &sflags);
+        const bool offscreen = (sflags & 1) != 0;
 
         /* register the death token early (a crash mid-attach still gets a
          * death-notification backstop); stale members are neutralized by
@@ -2159,7 +2191,7 @@ static binder_status_t host_on_transact(AIBinder* binder, transaction_code_t cod
         /* re-attach: the backend internally tears down the old entry with
          * the same id first (rebuilt after pause/evict; concurrent SURFACE
          * can't leak via overwrite either) */
-        if (backend_attach(id, anw) != 0) {
+        if (backend_attach(id, anw, offscreen) != 0) {
             LOGE("SURFACE %llu: backend attach failed", (unsigned long long)id);
             ANativeWindow_release(anw);
             AParcel_writeInt32(out, -1);

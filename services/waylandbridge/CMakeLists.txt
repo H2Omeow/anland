@@ -86,6 +86,20 @@ add_custom_command(
           ${AWL_GENERATED}/xdg-shell-protocol.c
   DEPENDS ${XDG_XML})
 
+# single-pixel-buffer v1 protocol codegen (nested compositors paint their
+# output background with it; implemented next to linux-dmabuf in awl_dmabuf.c)
+set(SPB_XML ${CMAKE_CURRENT_SOURCE_DIR}/protocols/single-pixel-buffer-v1.xml)
+add_custom_command(
+  OUTPUT ${AWL_GENERATED}/single-pixel-buffer-v1-server-protocol.h
+  COMMAND ${WAYLAND_SCANNER} server-header ${SPB_XML}
+          ${AWL_GENERATED}/single-pixel-buffer-v1-server-protocol.h
+  DEPENDS ${SPB_XML})
+add_custom_command(
+  OUTPUT ${AWL_GENERATED}/single-pixel-buffer-v1-protocol.c
+  COMMAND ${WAYLAND_SCANNER} public-code ${SPB_XML}
+          ${AWL_GENERATED}/single-pixel-buffer-v1-protocol.c
+  DEPENDS ${SPB_XML})
+
 # viewporter + fractional-scale v1 protocol codegen (#31 arbitrary-ratio zoom, awl_viewport.c in this dir)
 set(VP_XML ${CMAKE_CURRENT_SOURCE_DIR}/protocols/viewporter.xml)
 add_custom_command(
@@ -370,6 +384,8 @@ add_executable(waylandbridge
   ${AWL_GENERATED}/xdg-toplevel-icon-v1-server-protocol.h
   ${AWL_GENERATED}/viewporter-protocol.c
   ${AWL_GENERATED}/viewporter-server-protocol.h
+  ${AWL_GENERATED}/single-pixel-buffer-v1-protocol.c
+  ${AWL_GENERATED}/single-pixel-buffer-v1-server-protocol.h
   ${AWL_GENERATED}/fractional-scale-v1-protocol.c
   ${AWL_GENERATED}/fractional-scale-v1-server-protocol.h
   ${AWL_GENERATED}/linux-dmabuf-unstable-v1-protocol.c
