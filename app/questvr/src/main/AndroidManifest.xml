@@ -11,6 +11,15 @@
          bridge still binds the Touch profile and uses it when they wake up. -->
     <uses-feature android:name="oculus.software.handtracking" android:required="false"/>
     <meta-data android:name="com.oculus.handtracking.version" android:value="V2.0"/>
+    <!-- System keyboard as an overlay inside the immersive session (B on the
+         right controller), instead of dropping the app to a flat panel. -->
+    <uses-feature android:name="oculus.software.overlay_keyboard" android:required="false"/>
+    <!-- Passthrough (the real room behind the desktop), picked on the side panel. -->
+    <uses-feature android:name="com.oculus.feature.PASSTHROUGH" android:required="false"/>
+
+    <!-- Sound of the desktop on the quad arrives as PCM over TCP from the
+         container (DesktopAudio). -->
+    <uses-permission android:name="android.permission.INTERNET"/>
 
     <application
         android:label="@string/app_name"
@@ -22,6 +31,7 @@
             android:exported="true"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|density"
             android:launchMode="singleTask"
+            android:windowSoftInputMode="stateHidden|adjustNothing"
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
